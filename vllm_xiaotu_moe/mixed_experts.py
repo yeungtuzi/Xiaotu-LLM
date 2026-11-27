@@ -83,6 +83,48 @@ def _musa_active() -> bool:
     return musa_path_active()
 
 
+def _engine_has_ranged_dma(engine) -> bool:
+    """True only if the native engine can service ranged/tiled H2D copies.
+
+    A MUSA build may expose ``copy_hostbuf_to_device_2d`` while still having
+    only one shard (``XIAOTU_MOE_NOSHARD=1`` or a failed shard fill).  In that
+    case ``_dma_hostbuf_range`` cannot pick ``host_wbuf(0, n)`` and LayerPool
+    must not be selected.
+    """
+    if engine is None or not hasattr(engine, "copy_hostbuf_to_device_2d"):
+        return False
+    try:
+        return int(engine.shard_geometry()["ns"]) >= 2
+    except Exception:  # noqa: BLE001  older engines / missing geometry
+        return False
+
+
+def _gpu_prefill_keep_source(engine=None) -> bool:
+    """Whether the host source must survive until GPU prefill runs.
+
+    Only a MUSA/no-ranged-DMA engine needs the source: its tile ring cannot
+    DMA and has to stream the original host tensors.  A MUSA engine with the
+    new DMA binding and >=2 shards can release exactly like CUDA.
+    """
+    try:
+        from .gpu_prefill import gpu_prefill_min_tokens
+        if not (_musa_active() and gpu_prefill_min_tokens() > 0):
+            return False
+        if engine is not None and _engine_has_ranged_dma(engine):
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+try:
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+except Exception:  # noqa: BLE001  older vLLM / non-compile builds
+    def eager_break_during_capture(fn):
+        return fn
+
+
+@eager_break_during_capture
 def _musa_cpu_forward(engine, qlen: int, top_k: int, hidden, ids, weights, out) -> None:
     """MUSA correctness fallback: no CUDA runtime in the native engine.
 
@@ -443,6 +485,33 @@ def _cd_fail(rc: int, qlen: int, tag: str) -> None:
 #   原实现每层各 `os.environ.get` 一次（5 次/层，其中 `XIAOTU_ACT_DUMP` 是 dev-only
 #   却无条件读），纯浪费 3–5 µs/层。env 在进程内不变 ⇒ 导入期物化是等价语义。
 _ACT_DUMP_DIR = os.environ.get("XIAOTU_ACT_DUMP", "")
+# ⛔【2026-11-06】与 `XIAOTU_DECODE_DET` 同一教训：**环境变量传不到 worker**
+#   （实测：设了 env、服务重启后仍 0 个转储；Triton 缓存无新内核那次的机制相同）。
+#   ⇒ 增加文件兜底 `/tmp/xiaotu_act_dump_dir`：文件内容是目标目录。
+#   env 优先，其次是文件；两者都空 ⇒ 整段跳过（行为与历史一致）。
+if not _ACT_DUMP_DIR:
+    try:
+        with open("/tmp/xiaotu_act_dump_dir") as _fh:
+            _ACT_DUMP_DIR = _fh.read().strip()
+    except OSError:
+        _ACT_DUMP_DIR = ""
+if _ACT_DUMP_DIR:
+    # ⭐ 打一行、只打一次：让日志直接说明"导入期解析到哪个目录"，
+    #   避免靠字节数/时序去猜（曾因此误判成 env 覆盖）。
+    try:
+        import sys as _sys
+
+        print(f"[act-dump-import] dir={_ACT_DUMP_DIR!r} pid={__import__('os').getpid()}",
+              file=_sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+# ⛔【2026-11-06】原代码只**引用** `_ACT_DUMP_DONE` 却从未定义它 ⇒
+#   每次走到转储分支都抛 NameError，又被外层 `except Exception`（"绝不让 dev 钩子
+#   影响服务"）吞掉 ⇒ **激活转储功能静默失效**（实测全仓 grep 无定义）。
+#   ⇒ 在这里定义成模块级计数器：语义从"布尔一次"升级为"计数 N 次"，
+#     `XIAOTU_ACT_DUMP_MAX` 控制上限，默认 1 与原意一致。
+_ACT_DUMP_DONE = [0]
+_ACT_DUMP_SEEN = [0]   # 匹配计数（含被 SKIP 掉的）
 _PIN_HITSTAT_ON = os.environ.get("XIAOTU_PIN_HITSTAT", "1") != "0"
 # 【B 档 2026-10-28】PIN 路径的掩码/分流改用一个 Triton 内核（默认关，A/B 用）。
 _PIN_MASK_TRITON = (os.environ.get("XIAOTU_PIN_MASK_TRITON", "") not in ("", "0")
@@ -806,7 +875,8 @@ class _XiaotuExpertsMixin:
                     f"({getattr(layer, 'layer_name', '?')}): {why}",
                     flush=True,
                 )
-        self._maybe_release_source(layer)
+        if not _gpu_prefill_keep_source(getattr(self, "_xiaotu_engine", None)):
+            self._maybe_release_source(layer)
 
     @staticmethod
     def _stage_src(layer: torch.nn.Module, nm: str):
@@ -1217,9 +1287,12 @@ class _XiaotuExpertsMixin:
                     print(
                         f"[vllm-xtu-moe] spec draft layer "
                         f"{getattr(layer, 'layer_name', '?')} 落 CPU(默认)。"
-                        f"实测 GPU 常驻 draft 反而更慢(15.0 vs CPU draft 30.1 tok/s;"
-                        f"真 agent 载荷/k=4/MBT=8192/TP=2/outlen=256)⇒ 默认落 CPU。"
-                        f"旧依据 7.11 vs 10.76 t/s 已失效(今天'不开投机'基线就有 18.3 tok/s)。"
+                        f"⚠️ 2026-11-01 二次勘误: 15.0 vs 30.1 是【错误，不合逻辑】—— "
+                        f"GPU 常驻臂走的是有 bug 的代码路径(错误权重/量化/KV 或计数),"
+                        f"22% 是 bug 产物, 对 GLM 也不成立; 唯一结论是修路径后重测。"
+                        f"ds41f A/B 仅证明接受率相同; +6.6% 是旧 GPU 内核/n=4/含预填, 不是速度结论;"
+                        f"新小 M 内核(B1099/B1100)未参与, 分组版正确性未过, 端到端待重测;"
+                        f"代价 +1.47GiB / KV -1.47GiB ⇒ 默认落 CPU 是显存取舍。"
                         f"要强制常驻请显式 XIAOTU_MOE_RESIDENT_DRAFT=1。",
                         flush=True,
                     )
@@ -1352,6 +1425,10 @@ class _XiaotuExpertsMixin:
         import re as _re
         _m = _re.search(r"layers\.(\d+)", getattr(layer, "layer_name", ""))
         idx = int(_m.group(1)) if _m else -1
+        if not _engine_has_ranged_dma(eng):
+            # No pitched H2D binding, or only one shard: LayerPool's tiled
+            # loader would fail. Build the same 4 K-major planes with PyTorch.
+            return self._ensure_resident_fp8_pytorch(layer, dev, H, I, E, idx)
         pool = _xp.LayerPool(
             eng, dev, H, I, int(self._group_k), E, list(range(E)),
             layer_idx=idx, layout="fp8",
@@ -1364,6 +1441,72 @@ class _XiaotuExpertsMixin:
         )
         self._resident_fp8_pool = pool
         # ⭐ 2026-10-22:H2D 装载完成 ⇒ 主机源权重立刻释放(不再"常驻层永不释放")。
+        self._maybe_release_source(layer)
+        return pool
+
+    def _ensure_resident_fp8_pytorch(self, layer, dev, H, I, E, idx):
+        """No-DMA fallback for MUSA/static engines.
+
+        Build the same K-major planes as `expert_pool.LayerPool(layout="fp8")`:
+          w13 [E,H,2I], s13 [E,H/128,2I/128]
+          w2  [E,I,H], s2  [E,I/128,H/128]
+        The source checkpoint is N-major ([E,2I,H] / [E,H,I], scales N-major),
+        so the only work is one transpose + one H2D per plane.
+        """
+        b = 128
+        w13 = self._stage_src(layer, "w13_weight")
+        w2 = self._stage_src(layer, "w2_weight")
+        if w13 is None or w2 is None:
+            raise RuntimeError(f"resident(fp8/pytorch) layer{idx}: missing w13/w2")
+        s13 = None
+        s2 = None
+        if getattr(self, "_scales", None):
+            s13, s2 = self._scales
+        if s13 is None:
+            s13 = self._find_scale(layer, (self._scale_attrs[0],))
+        if s2 is None:
+            s2 = self._find_scale(layer, (self._scale_attrs[1],))
+        if s13 is None or s2 is None:
+            raise RuntimeError(f"resident(fp8/pytorch) layer{idx}: missing scales")
+        if tuple(w13.shape) != (E, 2 * I, H) or tuple(w2.shape) != (E, H, I):
+            raise RuntimeError(
+                f"resident(fp8/pytorch) layer{idx}: unexpected weights "
+                f"w13={tuple(w13.shape)} w2={tuple(w2.shape)}")
+        # N-major -> K-major. Do the transpose on the device: a host-side
+        # contiguous copy of every 1.6 GiB w13 leaves glibc arenas holding
+        # ~5 GiB/layer (observed 261 GiB RSS after 12 layers). The raw H2D is
+        # bandwidth-bound and the device transpose is cheap by comparison.
+        w13_t = w13.to(dev, non_blocking=False).transpose(1, 2).contiguous()
+        w13_t = w13_t.view(torch.uint8)
+        w2_t = w2.to(dev, non_blocking=False).transpose(1, 2).contiguous()
+        w2_t = w2_t.view(torch.uint8)
+        # scales: accept either N-major [E,2I/b,H/b] or K-major [E,H/b,2I/b].
+        if tuple(s13.shape[-2:]) == (2 * I // b, H // b):
+            s13 = s13.transpose(1, 2)
+        elif tuple(s13.shape[-2:]) != (H // b, 2 * I // b):
+            raise RuntimeError(
+                f"resident(fp8/pytorch) layer{idx}: unexpected s13 shape "
+                f"{tuple(s13.shape)}")
+        if tuple(s2.shape[-2:]) == (H // b, I // b):
+            s2 = s2.transpose(1, 2)
+        elif tuple(s2.shape[-2:]) != (I // b, H // b):
+            raise RuntimeError(
+                f"resident(fp8/pytorch) layer{idx}: unexpected s2 shape "
+                f"{tuple(s2.shape)}")
+        s13_t = s13.to(dev, non_blocking=False).contiguous().float()
+        s2_t = s2.to(dev, non_blocking=False).contiguous().float()
+        planes = (w13_t, s13_t, w2_t, s2_t)
+        class _P:
+            pass
+        pool = _P()
+        pool.planes = planes
+        _gib = sum(p.numel() * p.element_size() for p in planes) / 2**30
+        print(
+            f"[vllm-xtu-moe] GPU-resident(fp8/pytorch) layer{idx}: {E} experts, "
+            f"{_gib:.2f} GiB on {dev}; no-DMA K-major planes",
+            flush=True,
+        )
+        self._resident_fp8_pool = pool
         self._maybe_release_source(layer)
         return pool
 
@@ -1945,6 +2088,8 @@ class _XiaotuExpertsMixin:
         workspace2: torch.Tensor | None = None,
         expert_tokens_meta: object | None = None,
     ) -> torch.Tensor:
+    # alloc-audit: bounded _ACT_DUMP_DONE：长度恒为 1 的计数器（[0]）
+    # alloc-audit: bounded _ACT_DUMP_SEEN：长度恒为 1 的计数器（[0]）
         _lt_t0 = time.perf_counter() if _LT_ON else 0.0
         if apply_router_weight_on_input:
             raise NotImplementedError(
@@ -2073,11 +2218,9 @@ class _XiaotuExpertsMixin:
         # 引擎**始终**要建(非常驻层):GPU 流式路径读的就是引擎自有的紧凑分片
         # (NOTES §459),而且解码步无论如何都需要它。
         engine = None if _resident else self._ensure_engine(layer)
-        if not _resident:
-            # 惰性建引擎的这一刻,主机源张量已经没有任何消费者了 —— 立即释放。
-            # ⭐ 2026-10-22:原来这里还有 `and not _gp_on`(GPU prefill 开着就永不释放),
-            # 那是 §459 之前"GPU 流式直接读源张量"留下的;现在 GPU 流式读的是
-            # **引擎自有分片**,所以不再需要保留源 ⇒ 一律释放。
+        if not _resident and not (_gp_on and _gpu_prefill_keep_source(engine)):
+            # Only MUSA without ranged DMA needs the source for the tile-ring
+            # fallback.  CUDA/ds41f and DMA-capable MUSA release as before.
             self._maybe_release_source(layer)
         # Use the tensor the ENGINE was built from: for formats whose checkpoint
         # layout differs (INT4/WNA16), the `w2` argument is the raw packed tensor
@@ -2144,12 +2287,34 @@ class _XiaotuExpertsMixin:
                         int(self.moe_config.experts_per_token),
                         device=h_bf16.device, swiglu_limit=_lim)
                 else:
-                    out = gpu_moe_layer_fp8(
-                        h_bf16, ids_i32, wts_f32, *_pool.planes,
-                        H=int(self._H_eng), I=int(self._I_eng),
-                        K=int(self.moe_config.experts_per_token),
-                        device=h_bf16.device, swiglu_limit=_lim,
-                    )
+                    # ⭐【方案 B · 2026-11-13 · 默认关闭】常驻层改走 **bf16 张量核**。
+                    #   动机（台账 §423，全部实测）：`gpu_moe_layer_fp8` 离线单独跑
+                    #   = 328.8 ms/层 / **6.1 TFLOPS**，而 bf16 单个大 GEMM = 369.52 TFLOPS、
+                    #   `torch._grouped_mm` bf16 = 99–112 TFLOPS。根因是 fp8 内核用
+                    #   `_e4m3_uint8_to_f32(b_u8) * sc` **手工位运算解量化**，走 SIMT，
+                    #   **没用张量核**。
+                    #   ⇒ 先按 128×128 块尺度反量化成 bf16（复用缓冲），再 `_grouped_mm`。
+                    #   ⚠️ 默认关：不设 `XIAOTU_RESIDENT_BF16_MM=1` 时行为逐字不变。
+                    if os.environ.get("XIAOTU_RESIDENT_BF16_MM") == "1":
+                        from vllm_xiaotu_moe.gpu_prefill_fp8 import gpu_moe_layer_bf16
+
+                        if not globals().get("_BF16MM_ANNOUNCED"):
+                            globals()["_BF16MM_ANNOUNCED"] = True
+                            print("[resident-bf16] 常驻层走 bf16 张量核"
+                                  "（XIAOTU_RESIDENT_BF16_MM=1）", flush=True)
+                        out = gpu_moe_layer_bf16(
+                            h_bf16, ids_i32, wts_f32, *_pool.planes,
+                            H=int(self._H_eng), I=int(self._I_eng),
+                            K=int(self.moe_config.experts_per_token),
+                            device=h_bf16.device, swiglu_limit=_lim,
+                        )
+                    else:
+                        out = gpu_moe_layer_fp8(
+                            h_bf16, ids_i32, wts_f32, *_pool.planes,
+                            H=int(self._H_eng), I=int(self._I_eng),
+                            K=int(self.moe_config.experts_per_token),
+                            device=h_bf16.device, swiglu_limit=_lim,
+                        )
             else:
                 from vllm_xiaotu_moe.gpu_prefill import gpu_moe_layer
 
@@ -2271,6 +2436,32 @@ class _XiaotuExpertsMixin:
                 _tile_e = 0
             _gp_tiled = (bool(_gpu_pf) and engine is not None
                          and 0 < _tile_e < int(_E))
+            # ⭐ 诊断(2026-11-08)：长 prefill 每次打印一次"进程级状态量"，用于定位
+            #   "第 8 条 131K 起必错"到底累积了什么。默认关闭（XIAOTU_STATE_DBG=1 才打印）。
+            try:
+                import os as _osd  # 环境变量传不到 worker ⇒ 必须同时支持"文件判据"
+                if (_osd.path.exists("/tmp/xiaotu_state_dbg")
+                        or _osd.environ.get("XIAOTU_STATE_DBG") == "1") and int(qlen) > 2000:
+                    from vllm_xiaotu_moe import gpu_prefill as _gpd
+                    _st = _gpd.__dict__
+                    _parts = []
+                    for _n in ("_BUF_MOE", "_BUF_CACHE", "_SEG_BUF",
+                               "_TILE_RINGS", "_LANDING_BUF", "_SLOTS"):
+                        _d = _st.get(_n)
+                        _parts.append(f"{_n.lstrip('_')}={len(_d) if hasattr(_d, '__len__') else '?'}")
+                    _sb = _st.get("staging_bytes")
+                    _sbv = int(_sb()) if callable(_sb) else -1
+                    print(
+                        f"[xtu-state] qlen={int(qlen)} step={_st.get('_STEP', [0])[0]} "
+                        f"lastuse={len(_st.get('_LAST_USE', {}))} "
+                        + " ".join(_parts)
+                        + f" staging={_sbv / 2**30:.3f}GiB "
+                          f"alloc={torch.cuda.memory_allocated() / 2**30:.3f} "
+                          f"resv={torch.cuda.memory_reserved() / 2**30:.3f}",
+                        flush=True,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
             if not globals().get("_XTU_BR_PRINTED"):
                 globals()["_XTU_BR_PRINTED"] = True
                 print(
@@ -2736,12 +2927,47 @@ class _XiaotuExpertsMixin:
                             f"(need {_need} bytes, storage {_have} bytes, "
                             f"shape={tuple(_t.shape)})"
                         )
-                out = _gp_mod.gpu_moe_layer(
-                    h_bf16, ids_i32, wts_f32, w13h, s13h, w2h, s2h,
-                    H=hidden_size, I=int(w13h.shape[1]) // 2,
-                    K=int(self.moe_config.experts_per_token),
-                    device=_dev, slot=None,
-                )
+                # No-DMA build: the only working fallback is a full-layer
+                # H2D of the host source.  Do the byte transpose on the
+                # device; view(uint8) first avoids fp8 conversion kernels.
+                if _is_fp8:
+                    _Ib = 128
+                    w13u = w13h if w13h.dtype == torch.uint8 else w13h.view(torch.uint8)
+                    w2u = w2h if w2h.dtype == torch.uint8 else w2h.view(torch.uint8)
+                    w13d = w13u.to(_dev, non_blocking=False).transpose(1, 2).contiguous()
+                    w2d = w2u.to(_dev, non_blocking=False).transpose(1, 2).contiguous()
+                    s13d = s13h.to(_dev, non_blocking=False)
+                    s2d = s2h.to(_dev, non_blocking=False)
+                    _I2 = int(w13h.shape[1]) // 2
+                    if tuple(s13d.shape[-2:]) == (2 * _I2 // _Ib, hidden_size // _Ib):
+                        s13d = s13d.transpose(1, 2)
+                    elif tuple(s13d.shape[-2:]) != (hidden_size // _Ib, 2 * _I2 // _Ib):
+                        raise RuntimeError(
+                            f"gpu-prefill fp8 fallback: unexpected s13 shape "
+                            f"{tuple(s13h.shape)}")
+                    if tuple(s2d.shape[-2:]) == (hidden_size // _Ib, _I2 // _Ib):
+                        s2d = s2d.transpose(1, 2)
+                    elif tuple(s2d.shape[-2:]) != (_I2 // _Ib, hidden_size // _Ib):
+                        raise RuntimeError(
+                            f"gpu-prefill fp8 fallback: unexpected s2 shape "
+                            f"{tuple(s2h.shape)}")
+                    s13d = s13d.contiguous().float()
+                    s2d = s2d.contiguous().float()
+                    out = _gp_mod.gpu_moe_layer(
+                        h_bf16, ids_i32, wts_f32, w13d, s13d, w2d, s2d,
+                        H=hidden_size, I=_I2,
+                        K=int(self.moe_config.experts_per_token),
+                        device=_dev, slot=None,
+                    )
+                else:
+                    # MXFP4 expects raw N-major host tensors; it does its own
+                    # _kmajor_bytes conversion and raw e8m0 scale handling.
+                    out = _gp_mod.gpu_moe_layer(
+                        h_bf16, ids_i32, wts_f32, w13h, s13h, w2h, s2h,
+                        H=hidden_size, I=int(w13h.shape[1]) // 2,
+                        K=int(self.moe_config.experts_per_token),
+                        device=_dev, slot=None,
+                    )
             if not getattr(self, "_gpu_pf_dbg", False):
                 self._gpu_pf_dbg = True
                 _info = _GPF_INFO.get(_dev.index if hasattr(_dev, "index") else None)
@@ -3272,7 +3498,54 @@ class _XiaotuExpertsMixin:
         #   `XIAOTU_ACT_DUMP=<目录>`(+ 可选 `XIAOTU_ACT_DUMP_LAYER=<layer_name 子串>`)⇒ 每层一次。
         #   存 {h[M,H] bf16, ids[M,topk] int32, wts[M,topk] fp32, layer} —— 与 dev-docs/mywork/artifacts/ 的旧 dump 同格式 ✓
         _act_dump_dir = _ACT_DUMP_DIR   # 【R3】导入期物化，见文件头同名注释
-        if _act_dump_dir and not _ACT_DUMP_DONE[0]:
+        # ⛔【2026-11-06 确定性排查】原实现是"每进程一次"，而第一次 MoE forward 发生在
+        #   **预热**阶段 ⇒ 只能拿到预热样本，无法用来对拍真实 prompt。
+        #   ⇒ 增加两个**可选**闸门（都不设时行为逐字不变）：
+        #     `XIAOTU_ACT_DUMP_M_FILE`：文件里写期望的 token 数 M，只有 M 相等才转储
+        #        （预热与真实 prompt 的 M 通常不同 ⇒ 自动跳过预热）；
+        #     `XIAOTU_ACT_DUMP_MAX`：最多转储几次（默认 1 = 旧行为）；
+        #        ⭐ 设 2 即可在同一进程内拿到**同一 prompt 的两次**激活 ⇒
+        #           直接判定"分歧发生在本层之前还是之后"。
+        # ⛔ 三个闸门也支持**文件**：环境变量进不了 worker（见上），
+        #   文件优先，env 兜底。约定：
+        #     `/tmp/xiaotu_act_dump_M`     = 期望 M（0/缺省 = 不按 M 过滤）
+        #     `/tmp/xiaotu_act_dump_max`   = 最多转储次数（缺省 1）
+        #     `/tmp/xiaotu_act_dump_skip`  = 跳过前 N 次匹配（缺省 0）
+        def _pf_int(env_name, fname, dflt):
+            for _src in ("file", "env"):
+                try:
+                    if _src == "file":
+                        with open(fname) as _fh:
+                            return int(_fh.read().strip())
+                    _v = os.environ.get(env_name, "")
+                    if _v:
+                        return int(_v)
+                except (OSError, ValueError):
+                    continue
+            return dflt
+
+        _want_m = _pf_int("XIAOTU_ACT_DUMP_M_FILE", "/tmp/xiaotu_act_dump_M", 0)
+        _dump_max = max(1, _pf_int("XIAOTU_ACT_DUMP_MAX", "/tmp/xiaotu_act_dump_max", 1))
+        # `XIAOTU_ACT_DUMP_SKIP`：跳过前 N 次**匹配**的调用（用于越过渡预热阶段）
+        _dump_skip = max(0, _pf_int("XIAOTU_ACT_DUMP_SKIP", "/tmp/xiaotu_act_dump_skip", 0))
+        # ⛔ 用 **上界** 而不是相等：M 会被填充到固定桶（实测 == 1 永不成立，
+        #   一个转储都没出）⇒ `M <= want` 才能区分"decode 小 M"与"预热大 M"。
+        _m_ok = (not _want_m) or (int(h_bf16.shape[0]) <= _want_m)
+        if _m_ok:
+            _ACT_DUMP_SEEN[0] += 1
+        # ⛔【2026-11-06 实测】转储若落在 **CUDA graph 捕获**过程中会抛
+        #   `Cannot copy between CPU and CUDA tensors during CUDA graph capture`
+        #   （`.to("cpu")` 在 capture 里不合法）⇒ 必须显式跳过捕获期，
+        #   否则 SKIP 会被捕获阶段的调用全部吃掉、永远抓不到真实请求。
+        _cap = False
+        try:
+            import torch as _tch
+
+            _cap = bool(_tch.cuda.is_current_stream_capturing())
+        except Exception:  # noqa: BLE001
+            _cap = False
+        _skip_ok = _m_ok and (not _cap) and _ACT_DUMP_SEEN[0] > _dump_skip
+        if _act_dump_dir and _skip_ok and _ACT_DUMP_DONE[0] < _dump_max:
             _act_dump_layer = os.environ.get("XIAOTU_ACT_DUMP_LAYER", "")
             if not _act_dump_layer or _act_dump_layer in getattr(layer, "layer_name", ""):
                 try:
@@ -3280,7 +3553,11 @@ class _XiaotuExpertsMixin:
 
                     os.makedirs(_act_dump_dir, exist_ok=True)
                     _lname = getattr(layer, "layer_name", "layer").replace("/", "_")
-                    _p = os.path.join(_act_dump_dir, f"act_{_lname}.pt")
+                    # ⛔ 文件名必须带序号：`layer_name` 属性不存在 ⇒ 所有层都是
+                    #   `"layer"`，旧写法会让 48 层互相覆盖、最后只剩 1 个文件。
+                    _p = os.path.join(
+                        _act_dump_dir,
+                        f"act_{int(_ACT_DUMP_DONE[0]):03d}_{_lname}_M{int(h_bf16.shape[0])}.pt")
                     _t.save(
                         {
                             "h": h_bf16.detach().to("cpu"),
@@ -3292,7 +3569,7 @@ class _XiaotuExpertsMixin:
                     )
                     # ⚠️ 标记必须放在【模块级】：`self` 是**逐层**的 MoE 实例 ⇒ 放在 self 上会
                     #    "每层各存一份"（2026-10-05 实测因此产生 48 个文件 ✗）
-                    _ACT_DUMP_DONE[0] = True
+                    _ACT_DUMP_DONE[0] = int(_ACT_DUMP_DONE[0]) + 1
                     print(
                         f"[act-dump] saved {_p} layer={getattr(layer, 'layer_name', '?')} "
                         f"M={int(h_bf16.shape[0])} H={int(h_bf16.shape[1])} topk={int(ids_i32.shape[1])}",

@@ -72,7 +72,9 @@ def probe(port: int, n: int, uuid: str, maxtok: int) -> dict:
     if m is None and line:
         print(f"  [warn] 探针输出无法解析：{line[:120]}", flush=True)
     rec = {"raw": line, "hit": bool(m and m.group(4) == "✓"),
-           "ptok": m.group(2) if m else "?", "signature": None}
+           "ptok": m.group(2) if m else "?", "signature": None,
+           "finish": (m.group(7) if m else None),
+           "got_empty": bool(m and m.group(6).strip() in ("[]", "[ ]"))}
     # 签名用「实得 + 输出前 60 字」—— 同 prompt 十连发时要求完全一致
     sm = SIG_RE.search(line)
     if sm:
@@ -84,6 +86,29 @@ def probe(port: int, n: int, uuid: str, maxtok: int) -> dict:
     return rec
 
 
+def read_metric(port: int, pattern: str) -> str | None:
+    """从 /metrics 里按正则取第一个值；取不到返回 None（口径读不出与“值为 0”要能区分）。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=8) as r:
+            text = r.read().decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return None
+    m = re.search(pattern, text)
+    return m.group(1) if m else None
+
+
+def warn_truncated(records: list[dict], arm: str, maxtok: int) -> None:
+    """护栏（台账 #545）：`finish=length` 且实得为空 ⇒ 很可能是 maxtok 太小把答案截断了。
+    这类结果**不是“答错”**，该臂应判为“无效”，否则会把 0 命中当成退化证据。"""
+    n = len(records)
+    if n == 0:
+        return
+    trunc = sum(1 for r in records if r.get("finish") == "length" and r.get("got_empty"))
+    if trunc * 2 >= n:
+        print(f"  ⚠️ [{arm}] {trunc}/{n} 条 `finish=length` 且实得为空 ⇒ **maxtok={maxtok} 可能太小**，"
+              f"该臂应视为无效（见台账 #545），不要据此判“答错”")
+
+
 def check_A(port: int, n: int, maxtok: int, rounds: int = 1) -> tuple[bool, str]:
     """同 prompt ×10，可多轮采样：每一轮都必须 10/10 命中且签名唯一。
 
@@ -93,10 +118,12 @@ def check_A(port: int, n: int, maxtok: int, rounds: int = 1) -> tuple[bool, str]
     """
     sigs, hits = [], 0
     per_round = []
+    recs: list[dict] = []
     for _ in range(max(1, rounds)):
         rsigs, rhits = [], 0
         for _ in range(10):
             r = probe(port, n, "same-prompt-A", maxtok)
+            recs.append(r)
             rhits += int(r["hit"])
             rsigs.append(r["signature"])
         hits += rhits
@@ -106,6 +133,7 @@ def check_A(port: int, n: int, maxtok: int, rounds: int = 1) -> tuple[bool, str]
     all_rounds_unique = all(u == 1 and h == 10 for h, u in per_round)
     ok = hits == total and all_rounds_unique
     detail = "；".join(f"第{i+1}轮 {h}/10 签名 {u} 种" for i, (h, u) in enumerate(per_round))
+    warn_truncated(recs, "A", maxtok)
     return ok, f"A 同 prompt ×10×{max(1, rounds)}：命中 {hits}/{total}，{detail}（要求每轮 1 种）"
 
 
@@ -162,6 +190,10 @@ def main() -> int:
                     help="A 判据采样轮数（验收建议 3；见台账 #433 的偶发非确定性）")
     ap.add_argument("--soak-hours", type=float, default=0.0)
     ap.add_argument("--soak-n", type=int, default=2000)
+    ap.add_argument("--require-fresh", action="store_true",
+                    help="要求实例零历史（见台账 #547/#584）；不满足则退出码 3")
+    ap.add_argument("--max-success", type=int, default=1,
+                    help="配合 --require-fresh：允许的 request_success_total 上限")
     a = ap.parse_args()
 
     want = [c.strip().upper() for c in a.checks.split(",") if c.strip()]
@@ -178,6 +210,28 @@ def main() -> int:
     if health(a.port) != 200:
         print(f"⛔ 服务未就绪（port={a.port} /health 非 200）—— 先用 serve_ds41.sh 起服务")
         return 2
+
+    # ⭐ 零历史证明（台账 #547/#563/#584）：每次跑判据前都打印一行，
+    #    让“实例是否干净”成为日志里可查的事实，而不是记忆里的假设。
+    succ = read_metric(a.port, r"request_success_total[^ ]* ([0-9.e+]+)")
+    blk = read_metric(a.port, r'num_gpu_blocks="([0-9]+)"') or read_metric(
+        a.port, r"num_gpu_blocks\{[^}]*\} ([0-9]+)")
+    pc = read_metric(a.port, r'enable_prefix_caching="([A-Za-z]+)"') or read_metric(
+        a.port, r"enable_prefix_caching\{[^}]*\} ([A-Za-z0-9]+)")
+    succ_i = None
+    try:
+        succ_i = int(float(succ)) if succ is not None else None
+    except (TypeError, ValueError):
+        succ_i = None
+    print(f"[fresh] request_success_total={succ} num_gpu_blocks={blk} enable_prefix_caching={pc}")
+    if a.require_fresh:
+        if succ_i is None or blk is None:
+            print("⛔ 无法读取实例口径（/metrics 缺项）⇒ 该臂结果无效（--require-fresh）")
+            return 3
+        if succ_i > a.max_success:
+            print(f"⛔ 实例已有历史：request_success_total={succ_i} > {a.max_success} "
+                  f"⇒ 该臂结果无效（--require-fresh；见台账 #547）")
+            return 3
 
 
     results = []

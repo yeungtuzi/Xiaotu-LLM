@@ -10,6 +10,8 @@ MT   = int(os.environ.get("MAXTOK", "512"))
 SRC  = os.environ.get("SRC", "dev-docs/eval/gsm8k_test.jsonl")
 OUT  = os.environ.get("OUT", "/tmp/gsm8k_result.json")
 FEWSHOT = os.environ.get("FEWSHOT", "1") == "1"
+# ⭐ 2026-11-13: 模型名可按 env 覆盖（原来硬编码 DeepSeek-V4.1-Flash ⇒ 对 qfn 返回 404）
+MODEL = os.environ.get("MODEL", "DeepSeek-V4.1-Flash")
 
 def load(n):
     rows=[]
@@ -39,7 +41,7 @@ SYS = ("You are a careful math tutor. Solve the problem step by step. "
        "End your answer with a line of exactly the form '#### <number>' where <number> is the final answer.")
 def ask(p, retry=True):
     """用 chat 端点 ✓(deepseek_v41 只认 chat 词汇表;completions 会被当作续写 ✗)"""
-    body=json.dumps({"model":"DeepSeek-V4.1-Flash",
+    body=json.dumps({"model":MODEL,
                      "messages":[{"role":"system","content":SYS},{"role":"user","content":p}],
                      "max_tokens":MT,"temperature":0,"top_p":1}).encode()
     req=urllib.request.Request("http://127.0.0.1:%s/v1/chat/completions"%PORT, data=body,

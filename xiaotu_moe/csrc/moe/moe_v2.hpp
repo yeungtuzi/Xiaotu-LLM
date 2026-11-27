@@ -20,6 +20,9 @@
 #ifndef XIAOTU_MOE_MOE_V2_HPP
 #define XIAOTU_MOE_MOE_V2_HPP
 
+#if defined(XIAOTU_MOE_MUSA)
+#include <musa_runtime.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1693,6 +1696,12 @@ private:
     static void* shard_region(size_t total, int node,
                               const uint8_t* src,
                               const std::function<void(uint8_t*, const uint8_t*, size_t)>& copier) {
+        // 【2026-11-04】诊断/实验：把 host shard 强制放到指定 NUMA 节点。
+        // 默认不设 ⇒ 行为逐字不变（CUDA 生产路径不受影响）。
+        if (const char* _ov = std::getenv("XIAOTU_MOE_SHARD_NODE")) {
+            int _n = std::atoi(_ov);
+            if (_n >= 0) node = _n;
+        }
         void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return nullptr;
@@ -1768,7 +1777,27 @@ public:
     // (微基准 5.74 s/chunk vs 现在的 8.9 s)⇒ 每 chunk 省 ~3 s,直接换算成预填充吞吐。
     // **不额外占内存**(只是把已有页锁住,不复制),符合"不得额外多占系统内存"的约束。
     // 返回成功锁页的缓冲个数;失败只记数不抛(调用方可回退到 pageable)。
-#ifndef XIAOTU_MOE_NO_CUDA
+#if defined(XIAOTU_MOE_MUSA)
+    size_t pin_hostbufs() {
+        size_t ok = 0, tried = 0;
+        auto reg = [&](const void* ptr, size_t bytes) {
+            if (!ptr || !bytes) return;
+            ++tried;
+            musaError_t rc = musaHostRegister(const_cast<void*>(ptr), bytes,
+                                              musaHostRegisterDefault);
+            if (rc == musaSuccess || rc == musaErrorHostMemoryAlreadyRegistered) ++ok;
+            else fprintf(stderr, "[pin] musaHostRegister 失败(%zu bytes): %s\n",
+                         bytes, musaGetErrorString(rc));
+        };
+        const size_t n13 = shard_w13_node_bytes(), n2 = shard_w2_node_bytes();
+        for (size_t i = 0; i < w13_shard_.size(); ++i) reg(w13_shard_[i], n13);
+        for (size_t i = 0; i < w2_shard_.size(); ++i) reg(w2_shard_[i], n2);
+        reg(w13_g_, scale_w13_bytes());
+        reg(w2_g_, scale_w2_bytes());
+        fprintf(stderr, "[pin] host 分片锁页: %zu/%zu 个缓冲成功\n", ok, tried);
+        return ok;
+    }
+#elif !defined(XIAOTU_MOE_NO_CUDA)
     size_t pin_hostbufs() {
         size_t ok = 0, tried = 0;
         auto reg = [&](const void* ptr, size_t bytes) {

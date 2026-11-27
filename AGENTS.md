@@ -1,3 +1,9 @@
+# 0. ⭐ 通用纪律在 workspace 级
+
+- QA 错题本：`/root/lvllm/USER_QA_LEDGER.md`（原 xiaotu-llm 台账已迁入，append-only）
+- 铁律：`/root/lvllm/IRON_RULES.md`（含 W1 CED 20 层口径 / W2 重启纪律 / W3 禁 coredump / W4 MUSA 平台 / W5 记录纪律）
+- ⛔ 不许在项目里另建 QA 账本或铁律副本；项目 AGENTS.md 只写项目特有内容。
+
 ## ⛔⛔⛔ 【第一纪律 · 2026-10-25 用户明令：**不许阻塞前台**】（优先于本文件其余一切）
 
 > **用户原话**：「把不许阻塞前台变成第一纪律」「不要阻塞前台，说了多少次了」
@@ -570,35 +576,40 @@ and LLM use must at least be disclosed through an `Assisted-by:` line」；
 同仓 vLLM #60015 的提交当时**只写了 Signed-off-by、漏了 Assisted-by**（2026-10-29 核对）。
 台账：`dev-docs/USER_QA_LEDGER.md` #354。
 
-## ⛔⛔⛔ 【CED 默认必须开启】2026-10-31 用户明令
+## ⛔⛔⛔ 【decoder-side SWA bounded replay 默认必须开启】2026-10-31 用户明令（历史标题曾误称「CED 默认必须开启」）
+
+> ⚠️ **命名说明（2026-11-09 术语铁律）**：本节历史标题写作「CED 默认必须开启」，其中 `CED` 实指**脚本变量**，
+> 它控制的是 **decoder-side SWA bounded replay**（`--swa-bounded-replay`），**与 Causal Encoder-Decoder 架构无关**。
+> 下方用户原话保留原样（当时的用词），但按现行术语读作「decoder-side SWA bounded replay 必须默认开启」。
+> 权威定义见 `dev-docs/GLOSSARY.md`；机械检查 `bash scripts/check_terms.sh`。
 
 > **用户原话**：「记一个纪律：除非测试需要，否则 CED 应该永远开启」
 
 ### 事实
 
-* CED 由 `--swa-bounded-replay` 开启（上游 #56752 复用 `CacheConfig.swa_bounded_replay`，**没有独立旗标**）；
-* `scripts/serve_v41.sh` 的默认是 **`CED=1`（开）**，`CED=0` 才加 `--no-swa-bounded-replay`；
+* **decoder-side SWA bounded replay** 由 `--swa-bounded-replay` 开启（上游 #56752 复用 `CacheConfig.swa_bounded_replay`，**没有独立旗标**）；
+* `scripts/serve_v41.sh` 的默认是 **`CED=1`**（脚本变量，含义：让 decoder-side SWA bounded replay 生效），`CED=0` 才加 `--no-swa-bounded-replay`；
 * ⚠️ **直接用 `python -m vllm.entrypoints.openai.api_server` 起服务时不会自动带这个旗标** ⇒
-  CED 静默关闭（2026-10-31 实测：生产 k3 正是这样起的，prefill 只有 804 tok/s，而 CED 开启应≈1.1K+）。
+  decoder-side SWA bounded replay 静默关闭（2026-10-31 实测：生产 k3 正是这样起的，prefill 只有 804 tok/s，而它开启时应≈1.1K+）。
 
 ### 纪律
 
-1. ✅ **生产 / 长稳 / 基准，一律 CED=1**；只有**专门做 CED A/B** 时才允许 CED=0，且必须在报告里注明该臂是基线臂。
+1. ✅ **生产 / 长稳 / 基准，一律 `CED=1`（脚本变量）＝ decoder-side SWA bounded replay 开启**；只有**专门做它的 A/B** 时才允许 `CED=0`，且必须在报告里注明该臂是基线臂。
 2. ⛔ **起服务后必须验证生效**，不能只看"旗标传了"：
    * 命令行含 `--swa-bounded-replay`（机械检查：`bash scripts/check_ced_on.sh`）；
-   * 日志**不得**出现 `SWA bounded replay needs model runner V2`（出现即 CED 未生效）；
+   * 日志**不得**出现 `SWA bounded replay needs model runner V2`（出现即 decoder-side SWA bounded replay 未生效）；
    * 开关在 `CacheConfig` 构造时读取 ⇒ **起来后改不了**，只能重启。
 3. ⛔ **不得用直接 `api_server` 命令行绕过 `serve_v41.sh`** 做"生产口径"测量；确实要绕过时，必须显式补 `--swa-bounded-replay`。
-4. ⭐ 报告里凡出现 prefill 数字，**必须标注 CED=1 / CED=0**，否则该数字不可比（历史 README 1,190 是 CED=1 口径）。
+4. ⭐ 报告里凡出现 prefill 数字，**必须标注 `CED=1`/`CED=0`（脚本变量）**，否则该数字不可比（历史 README 1,190 是该变量为 1 时的口径）。
 
 ### ⚠️ 2026-10-31 勘误（同纪律，当天更正）
 
 上节第 2 条中"命令行**含** `--swa-bounded-replay` 才算生效"的判据**是错的**，原因：
 
 * 本树 `vllm/config/cache.py:240` 的默认值是 **`swa_bounded_replay: bool = True`** ⇒
-  **CED 默认就是开的**；`--swa-bounded-replay` 是 **no-op**，只有 `--no-swa-bounded-replay` 才关掉它；
-* 因此"命令行里没有该旗标"**不等于** CED 关闭（实测：生产 k3 从未传过该旗标，CED 一直是开的，
-  日志里也没有 `SWA bounded replay needs model runner V2` 警告，KV 池占用与 CED 开启相符）。
+  **decoder-side SWA bounded replay 默认就是开的**；`--swa-bounded-replay` 是 **no-op**，只有 `--no-swa-bounded-replay` 才关掉它；
+* 因此"命令行里没有该旗标"**不等于**它被关闭（实测：生产 k3 从未传过该旗标，decoder-side SWA bounded replay 一直是开的，
+  日志里也没有 `SWA bounded replay needs model runner V2` 警告，KV 池占用与 decoder-side SWA bounded replay 开启相符）。
 
 ⇒ **正确判据（脚本 `scripts/check_ced_on.sh` 已按此实现）**：
 
@@ -606,7 +617,7 @@ and LLM use must at least be disclosed through an `Assisted-by:` line」；
 2. 日志**不含** `SWA bounded replay needs model runner V2`
    （该机制要求 `use_v2_model_runner`，见 `vllm/models/deepseek_v41/attention.py:530`）。
 
-⇒ 推论：**要做 CED A/B，基线臂必须显式传 `--no-swa-bounded-replay`**；
+⇒ 推论：**要做它的 A/B，基线臂必须显式传 `--no-swa-bounded-replay`**；
 "传了 `--swa-bounded-replay`"与"没传"在行为上**完全等价**。
 
 ## ⛔⛔⛔ 【ds41f 只有一个启动入口】2026-11-01 用户明令
@@ -723,6 +734,41 @@ so we conservatively reject the combination».
 
 ⭐ 推论（写进判据）：**“进程内免重算 prefill”和“重启后仍免 prefill”是两件事**——
 前者不需要 connector，后者需要，而后者与碎片治理不可兼得。
+
+## ⛔⛔⛔ 【术语铁律 · 2026-11-09 用户明令】CED 只能指 **Causal Encoder-Decoder**；`SWA bounded replay` 不得缩写
+
+> **用户原话**：「好，完全禁止 CED 的错误用法，**CED 只能用于指代 causal encoder decoder**，
+> **SWA 是 SWA**，后面的 **bounded replay 不要再缩写了**」
+> 来由：同日会话里把三者混用，用户连续纠正三次（`dev-docs/USER_QA_LEDGER.md` #415–#417）。
+
+### 硬规则
+
+1. ⛔ **`CED` 唯一合法含义 = Causal Encoder-Decoder**（DeepSeek-V4.1-Flash 的**架构**：
+   40 层 = 20 层因果编码器 + 20 层解码器；decoder 的 global KV 由编码器末层隐状态投影得到，
+   ⇒ prefill 只跑编码器）。**没有**任何 serving 旗标能开关它。
+2. ⛔ **禁止**用 `CED` 指代：① `--swa-bounded-replay` 或 decoder 侧回放优化；② 某个部署技巧；
+   ③ 某个开关。⇒ 需要说"**decoder-side SWA bounded replay**"时**写全称**。
+3. ⛔ **`SWA` 只能指 Sliding Window Attention**（每层最后 128 位置的窗口 KV，FP8 不压缩）；
+   不要用它指代回放优化，也不要把它与 `CED` 当同义词。
+4. ⛔ **`SWA bounded replay` 一律写全称**，禁止任何缩写（包括 `SBR`、`SWA-BR`、`BR`）。
+   我们这棵树/脚本里与之对应的旗标是 `--swa-bounded-replay`。
+5. ⛔ **脚本变量已改名（2026-11-09）**：`CED=0/1` → **`SWA_BOUNDED_REPLAY=0/1`**
+   （`scripts/serve_ds41.sh` / `scripts/serve_v41.sh`；旧名仍被接受但会打印弃用警告，语义相同）。
+   引用时必须写清"`SWA_BOUNDED_REPLAY=1`（让 decoder-side SWA bounded replay 生效）"，不得写成"CED 开/关"。
+   ⛔ 通用规则：**凡"看名字猜不出它控制什么"的参数/环境变量，一律用全称**；改名必须留别名兼容旧命令行。
+6. ✅ **首次出现必须展开**：`CED`/`SWA` 等在文档、回复、提交信息里第一次出现，
+   要写成"全称 + 代码/旗标位置"，再当论据用（权威定义见 `dev-docs/GLOSSARY.md`）。
+
+### 机械判据
+
+```bash
+bash scripts/check_terms.sh            # 默认扫 AGENTS.md + GLOSSARY + 当前结项材料
+bash scripts/check_terms.sh --all      # 全量扫 dev-docs/ docs/（历史文件命中只提示，不算新违规）
+```
+
+* 命中"把 `CED` 当旗标/优化/开关"、"`CED` 与 `--swa-bounded-replay` 并列成同义词"、
+  "`SBR`/`SWA-BR` 等缩写" ⇒ 退出码非 0，**必须改**；
+* 勘误行可写 `❌`/`勘误` 豁免（保留历史记录，不篡改旧文）。
 
 ## ⛔⛔⛔ 【文档时效定律】2026-11-01 用户明令
 
@@ -875,6 +921,30 @@ grep -n '^GPU_UTIL=\|^CED=\|^EXPANDABLE=' scripts/serve_ds41.sh
 
 2026-11-04 为 qfn 实验在 S5000 上用 `sed -i` 直接改 wrapper；
 虽然只是启动脚本，但违反了“唯一真源”的方向性。今后所有 wrapper/参数变化先在本地落盘，再单向部署。
+
+## ⛔⛔⛔ 【唯一真源 + 不落 /tmp · 2026-11-10 用户明令】
+
+> **用户原话**：「本地是唯一真源的意思就是**所有的代码和文档均以本地（harness）为准**，
+> a100 服务器是一个**纯粹的编译/调试/性能测试环境**，另外，**尽量不要使用重启会丢的 /tmp 目录放东西（两边都是）**」
+
+### 硬规则
+
+1. ⛔ **本地 = 唯一真源，范围包含"代码 + 文档"**：`docs/`、`dev-docs/`、`scripts/`、`patches/` 的权威副本都在本机工作树；
+   远端上的同名文件只是**部署副本**，不得据以反向覆盖本地。
+2. ⛔ **远端只做编译 / 调试 / 性能测试**：不写代码、不写文档、不改脚本与配置（唯一例外：用户当次指示的系统运维，
+   如装驱动、开免密 sudo —— 且必须在本地文档里留处置记录）。
+3. ⛔ **两边都别把"要留的东西"放 `/tmp`**（重启即丢）：
+   * 远端持久区：`/home/user/lvllm/{run,logs,dev-docs}` 等；
+   * 本地持久区：仓库内 `dev-docs/report/tuning/logs/…`；
+   * `/tmp` 只允许放**可再生的临时物**（一次性探针输出、编译中间物）。
+4. ✅ 判据：**"重启后还要不要这个文件？" 要 ⇒ 不许放 /tmp**。
+   机械自检：`grep -rn "/tmp/" scripts/*.sh | grep -vE "^#|临时|tmpfs"` 里出现的持久产物路径一律改掉。
+
+### 来由
+
+2026-11-09 机器故障重启后，远端 `/tmp/ab`（当时的全部判据脚本与转储）**整个消失**；
+而 2026-11-10 又发现新系统里 `/tmp` 依旧是 tmpfs。⇒ 判据与仪器一律进仓库（`scripts/`、`patches/`），
+输出落持久目录。
 
 ## ⛔⛔⛔ 【SSH 长连接纪律 · 2026-11-04 用户明令】**不要一命令一重连**
 

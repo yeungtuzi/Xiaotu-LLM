@@ -1715,6 +1715,7 @@ def _install_ced_kvinsert_shim() -> list[str]:
 
     @functools.wraps(orig)
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
+        # alloc-audit: bounded _ATTN_DIAG（计数器 `n` 上限 400，无累积容器）
         try:
             # 【§604k】**必须是"步级"条件,不能用"逐层"**:实测(§604j)把门控收紧成
             # "只对本层被切片的 attn 生效"后,**层 22..39 也崩了** —— 因为它们收到的是
@@ -2165,6 +2166,762 @@ def _install_qfn_experts_gpu_shim() -> list[str]:
     return applied
 
 
+# ---------------------------------------------------------------------------
+# shim: 块池 / 前缀缓存**不变量诊断**（默认关，`XIAOTU_DIAG_PC=1` 才装）
+# ---------------------------------------------------------------------------
+_PC_DIAG = {"n": 0, "issued": 0, "live": set(), "double": 0, "freed": 0}  # alloc-audit: bounded（计数器；`live` 上限 = 该实例 KV 池块数，实测 21,330）
+
+
+def _install_pc_diag_shim() -> list[str]:
+    """诊断探针：检查「同一个 KV 块被同时分配给两个在用请求」（双重分配）。
+
+    做法：包 `BlockPool.get_new_blocks` / `free_blocks` / `cache_full_blocks`，
+    维护"当前在用块集合"，分配时若返回的块已在集合里 ⇒ 打印 `DOUBLE-ALLOC`。
+    **只读、限流（前 120 条）、默认关**；不改任何行为。
+    """
+    if os.environ.get("XIAOTU_DIAG_PC") != "1":
+        return []
+    try:
+        from vllm.v1.core import block_pool as _bp
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip pc diag shim: {type(exc).__name__}: {exc}")
+        return []
+    cls = getattr(_bp, "BlockPool", None)
+    if cls is None:
+        return []
+    orig_new = getattr(cls, "get_new_blocks", None)
+    orig_free = getattr(cls, "free_blocks", None)
+    if orig_new is None or getattr(orig_new, "_xtu_pc_diag", False):
+        return []
+
+    def _fq(self):
+        q = getattr(self, "free_block_queue", None)
+        try:
+            return len(q)
+        except Exception:  # noqa: BLE001
+            return -1
+
+    @functools.wraps(orig_new)
+    def get_new_blocks(self, num_blocks, *a, **k):
+        # alloc-audit: bounded _PC_DIAG（计数器 + 在用块集合；集合上限 = 该实例 KV 池块数 21,330）
+        out = orig_new(self, num_blocks, *a, **k)
+        try:
+            ids = [b.block_id for b in out]
+            dup = [i for i in ids if i in _PC_DIAG["live"]]
+            if dup:
+                _PC_DIAG["double"] += 1
+                _log(f"[pc-diag] DOUBLE-ALLOC n={len(dup)} 样例={dup[:8]} "
+                     f"累计={_PC_DIAG['double']}")
+            _PC_DIAG["live"].update(ids)
+            _PC_DIAG["issued"] += len(ids)
+            if _PC_DIAG["n"] < 120:
+                _PC_DIAG["n"] += 1
+                _log(f"[pc-diag] alloc n={len(ids)} free={_fq(self)} "
+                     f"live={len(_PC_DIAG['live'])} issued={_PC_DIAG['issued']} "
+                     f"maxid={max(ids) if ids else -1}")
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    get_new_blocks._xtu_pc_diag = True
+    cls.get_new_blocks = get_new_blocks
+
+    if orig_free is not None:
+        @functools.wraps(orig_free)
+        def free_blocks(self, blocks, *a, **k):
+            # alloc-audit: bounded _PC_DIAG（只减不增的集合操作 + 计数器）
+            try:
+                ids = [b.block_id for b in blocks]
+                for i in ids:
+                    _PC_DIAG["live"].discard(i)
+                _PC_DIAG["freed"] += len(ids)
+                if _PC_DIAG["n"] < 160:
+                    _PC_DIAG["n"] += 1
+                    _log(f"[pc-diag] free n={len(ids)} free={_fq(self)} "
+                         f"live={len(_PC_DIAG['live'])} freed={_PC_DIAG['freed']}")
+            except Exception:  # noqa: BLE001
+                pass
+            return orig_free(self, blocks, *a, **k)
+
+        free_blocks._xtu_pc_diag = True
+        cls.free_blocks = free_blocks
+
+    _log("pc-diag shim installed (XIAOTU_DIAG_PC=1)：块池双重分配检测已开")
+    return ["pc-diag"]
+
+
+# ---------------------------------------------------------------------------
+# shim: attention / KV 写入侧**不变量诊断**（默认关，`XIAOTU_DIAG_ATTN=1` 才装）
+# ---------------------------------------------------------------------------
+_ATTN_DIAG = {"n": 0, "seq": 0}  # alloc-audit: bounded（计数器，`a` 上限 200；无累积容器）
+
+
+def _install_attn_diag_shim() -> list[str]:
+    """诊断探针：打印每步 `slot_mapping` 的规模与极值，以及 q/kv/positions 行数。
+
+    目的：D（8×131K 连发第 8 条出错）已排除块池双重分配，
+    剩下要回答的是「KV 写入的位置是否越界/错位」。
+    **只读、限流（前 200 条）、默认关。**
+    """
+    if os.environ.get("XIAOTU_DIAG_ATTN") != "1":
+        return []
+    # alloc-audit: bounded _ATTN_DIAG（本函数内两处计数器均上限 200，无累积容器）
+    try:
+        from vllm.models.deepseek_v41.attention import DeepseekV4Attention as _A
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip attn diag shim: {type(exc).__name__}: {exc}")
+        return []
+    orig = getattr(_A, "_fused_qnorm_rope_kv_insert", None)
+    if orig is None or getattr(orig, "_xtu_attn_diag", False):
+        return []
+
+    def _capturing() -> bool:
+        # ⛔ 图捕获期**绝对不能**做 GPU→CPU 同步（`.max()/.min()/int(tensor)` 都会同步），
+        #    否则 `cudaErrorStreamCaptureInvalidated` ⇒ 引擎起不来（2026-11-14 实测踩过）。
+        try:
+            import torch as _t
+
+            return bool(_t.cuda.is_current_stream_capturing())
+        except Exception:  # noqa: BLE001
+            return True   # 判不出来就当在捕获：宁可少打日志，不可弄坏启动
+
+    @functools.wraps(orig)
+    def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
+        try:
+            # 只记 prefill（q 很大）；预热/剖析的 dummy 步 pos_max=0、slot_mapping 全 -1，会白吃额度。
+            if (_ATTN_DIAG["n"] < 400 and isinstance(attn_metadata, dict)
+                    and not _capturing() and int(q.shape[0]) >= 1024):
+                pfx = getattr(getattr(self, "swa_cache_layer", None), "prefix", None)
+                md = attn_metadata.get(pfx) if pfx is not None else None
+                sm = getattr(md, "slot_mapping", None)
+                sm_n = int(sm.numel()) if sm is not None else -1
+                sm_max = int(sm.max()) if sm_n > 0 else -1
+                sm_min = int(sm.min()) if sm_n > 0 else -1
+                # alloc-audit: bounded _ATTN_DIAG（计数器 `n` 上限 400）
+                _ATTN_DIAG["n"] += 1
+                _log(f"[attn-diag] q={int(q.shape[0])} kv={int(kv.shape[0])} "
+                     f"pos_max={int(positions.max()) if hasattr(positions, 'max') else -1} "
+                     f"sm_n={sm_n} sm_min={sm_min} sm_max={sm_max}")
+        except Exception:  # noqa: BLE001
+            pass
+        return orig(self, q, kv, positions, attn_metadata)
+
+    _fused_qnorm_rope_kv_insert._xtu_attn_diag = True
+    _A._fused_qnorm_rope_kv_insert = _fused_qnorm_rope_kv_insert
+    try:
+        from vllm.v1.core.kv_cache_manager import KVCacheManager as _KCM
+
+        _orig_alloc = getattr(_KCM, "allocate_slots", None)
+        if _orig_alloc is not None and not getattr(_orig_alloc, "_xtu_alloc_diag", False):
+            @functools.wraps(_orig_alloc)
+            def allocate_slots(self, request, *a, **k):
+                # alloc-audit: bounded _ATTN_DIAG（计数器 `a` 上限 200，无累积容器）
+                out = _orig_alloc(self, request, *a, **k)
+                try:
+                    if _ATTN_DIAG.setdefault("a", 0) < 200:
+                        _ATTN_DIAG["a"] += 1
+                        nct = getattr(request, "num_computed_tokens", -1)
+                        ntok = getattr(request, "num_tokens", -1)
+                        _log(f"[alloc-diag] req={str(getattr(request, 'request_id', '?'))[:12]} "
+                             f"num_tokens={ntok} num_computed={nct} "
+                             f"slots={'None' if out is None else 'ok'}")
+                except Exception:  # noqa: BLE001
+                    pass
+                return out
+
+            allocate_slots._xtu_alloc_diag = True
+            _KCM.allocate_slots = allocate_slots
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip alloc-diag: {type(exc).__name__}: {exc}")
+
+    # 【补挂点】长 prefill **不走** `_fused_qnorm_rope_kv_insert`（实测一条都没记到），
+    # 故同时挂 `forward`（最外层，prefill/decode 都会经过）。
+    _orig_fwd = getattr(_A, "forward", None)
+    if _orig_fwd is not None and not getattr(_orig_fwd, "_xtu_attn_diag_fwd", False):
+
+        @functools.wraps(_orig_fwd)
+        def forward(self, *a, **k):
+            # alloc-audit: bounded _ATTN_DIAG（只用计数器 `n`，上限 400）
+            try:
+                # ⛔ 该 forward 签名是 (positions, hidden_states, llama_4_scaling)：
+                #    **attn_metadata 不在参数里**，必须从 vLLM 的 forward context 取。
+                from vllm.forward_context import get_forward_context as _gfc
+
+                qn = -1
+                for _x in (k.get("positions"), a[0] if a else None):
+                    if hasattr(_x, "shape"):
+                        qn = int(_x.shape[0])
+                        break
+                if _ATTN_DIAG["n"] < 1500 and qn >= 1024 and not _capturing():
+                    ctx = _gfc()
+                    md = getattr(ctx, "attn_metadata", None)
+                    # 【按 KV 组分别打印】6 个组的块大小不同（8/32/128），混在一起比没有意义。
+                    per = []
+                    if isinstance(md, dict):
+                        seen = set()
+                        for _v in md.values():
+                            sl = getattr(_v, "slot_mapping", None)
+                            if sl is None:
+                                continue
+                            try:
+                                bsz = int(getattr(_v, "block_size", -1))
+                            except Exception:  # noqa: BLE001
+                                bsz = -1
+                            if bsz in seen:
+                                continue
+                            seen.add(bsz)
+                            per.append((bsz, int(sl.numel()), int(sl.max())))
+                    _ATTN_DIAG["n"] += 1
+                    _log(f"[attn-diag/grp] q={qn} groups="
+                         + " ".join(f"b{b}:n{n}:max{m}" for b, n, m in sorted(per)))
+            except Exception:  # noqa: BLE001
+                pass
+            return _orig_fwd(self, *a, **k)
+
+        forward._xtu_attn_diag_fwd = True
+        _A.forward = forward
+
+    _log("attn-diag shim installed (XIAOTU_DIAG_ATTN=1)：slot_mapping 极值已开")
+    return ["attn-diag"]
+
+
+def _install_logits_diag_shim() -> list[str]:
+    """诊断探针：dump **采样前的 logits 摘要**，用于定位验收 A 的非确定性来源。
+
+    背景（台账 #556/#558/#561）：同一 prompt 连发时，冷 prefill 的**首 token 稳定**，
+    但到 16/32/128 token 起分叉 ⇒ 分歧发生在 decode 段。要判定"哪一步开始不同"，
+    必须在**采样器入口**记录 logits 的指纹，而不是只看输出文本。
+
+    做法：包 `vllm.v1.sample.sampler.Sampler.forward`，每次调用打印
+    `[logits-diag] call=<n> rows=<行数> amax=<最大 logit 的 token> amaxv=<对应值> hash=<指纹>`。
+    **只读、限流（默认前 12 次调用）、默认关**；CUDA graph 捕获期间跳过。
+    """
+    if os.environ.get("XIAOTU_DIAG_LOGITS") != "1":
+        return []
+    try:
+        import torch
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip logits diag shim: {type(exc).__name__}: {exc}")
+        return []
+    # ⚠️ 2026-11-14 实测（台账 #596）：只包 `Sampler.forward` **不生效** ——
+    #    `TopKTopPSampler` 在 init 时把 `forward` 绑成自己的实现（见 gpu_model_runner 的注释），
+    #    基类方法被遮蔽；而且 decode 走图重放时 Python 根本不被调用。
+    #    ⇒ 这里对**所有候选类**都包一层，能包到就包。
+    _cands = []
+    for _mod, _name in (
+        ("vllm.v1.sample.sampler", "Sampler"),
+        ("vllm.v1.sample.sampler", "TopKTopPSampler"),
+        ("vllm.v1.sample.ops.topk_topp_sampler", "TopKTopPSampler"),
+        # ⚠️ 2026-11-14 实测（台账 #600）：spec=1 时真正的采样走**投机验证器**，
+        #    前面三个类在稳态一行业务量都不会经过（只有预热期走基类 Sampler）。
+        ("vllm.v1.sample.rejection_sampler", "RejectionSampler"),
+    ):
+        try:
+            _m = __import__(_mod, fromlist=[_name])
+            _c = getattr(_m, _name, None)
+            if _c is not None and _c not in _cands:
+                _cands.append(_c)
+        except Exception:  # noqa: BLE001
+            continue
+    if not _cands:
+        _log("skip logits diag shim: 未找到任何 Sampler 类")
+        return []
+    try:
+        limit = int(os.environ.get("XIAOTU_DIAG_LOGITS_N", "12"))
+    except ValueError:
+        limit = 12
+    state = {"n": 0}
+    applied: list[str] = []
+
+    # ⚠️ 2026-11-14 实测（台账 #599）：`TopKTopPSampler.__init__` 里
+    #    `self.forward = self.forward_native` —— 那是**实例属性**，会遮蔽类属性 `forward`！
+    #    所以只包类上的 `forward` 对已创建的实例无效；必须同时包 `forward_native`
+    #    （init 绑定的是 `forward_native` 的值 ⇒ 包它才能让实例拿到我们的 wrapper）。
+    def _make(orig_fn, cls_name):
+        @functools.wraps(orig_fn)
+        def _fwd(self, logits=None, *a, **k):
+            try:
+                if state["n"] < limit and logits is not None and hasattr(logits, "numel") \
+                        and logits.numel() > 0:
+                    capturing = False
+                    try:
+                        capturing = bool(torch.cuda.is_current_stream_capturing())
+                    except Exception:  # noqa: BLE001
+                        capturing = True
+                    if not capturing:
+                        with torch.no_grad():
+                            x = logits.detach().to(torch.float32)
+                            if x.dim() > 1:
+                                x = x[-1]
+                            amax = int(torch.argmax(x).item())
+                            amaxv = float(x[amax].item())
+                            fp = float((x * 1000.0).round().sum().item())
+                        state["n"] += 1
+                        _log(f"[logits-diag] call={state['n']} via={cls_name} "
+                             f"rows={int(logits.shape[0])} amax={amax} "
+                             f"amaxv={amaxv:.6f} hash={fp:.1f}")
+            except Exception:  # noqa: BLE001
+                pass
+            return orig_fn(self, logits, *a, **k)
+
+        _fwd._xtu_logits_diag = True
+        return _fwd
+
+    for _cls in _cands:
+        for _tname in ("forward_native", "forward"):
+            orig = getattr(_cls, _tname, None)
+            if orig is None or getattr(orig, "_xtu_logits_diag", False):
+                continue
+            try:
+                setattr(_cls, _tname, _make(orig, f"{_cls.__name__}.{_tname}"))
+                applied.append(f"{_cls.__name__}.{_tname}(logits-diag)")
+            except Exception:  # noqa: BLE001
+                continue
+    # ⚠️ 2026-11-14 实测（台账 #602）：只改**类属性**对**已存在的实例**无效 ——
+    #    `TopKTopPSampler.__init__` 把 `self.forward` 绑成实例属性，而采样器实例
+    #    往往在 shim 安装**之前**就创建好了。这里做一次 `gc` 扫描，给活着的实例
+    #    也补上 wrapper（只做一次，开销可忽略）。
+    try:
+        import gc as _gc
+        _names = {c.__name__ for c in _cands}
+        _patched = 0
+        for _obj in _gc.get_objects():
+            try:
+                if type(_obj).__name__ not in _names:
+                    continue
+                for _tn in ("forward_native", "forward"):
+                    _fn = getattr(_obj, _tn, None)
+                    if _fn is None or getattr(_fn, "_xtu_logits_diag", False):
+                        continue
+                    if getattr(type(_obj), _tn, None) is not None and \
+                            getattr(getattr(type(_obj), _tn), "_xtu_logits_diag", False):
+                        continue        # 类已包过且该实例未覆盖 ⇒ 无需再包
+                    setattr(_obj, _tn, _make(_fn, f"{type(_obj).__name__}[inst].{_tn}"))
+                    _patched += 1
+            except Exception:  # noqa: BLE001
+                continue
+        if _patched:
+            applied.append(f"live-instances({_patched})")
+    except Exception:  # noqa: BLE001
+        pass
+    return applied
+
+
+
+def _install_kvsum_diag_shim() -> list[str]:
+    """诊断探针：KV **写入前**的内容指纹（回答 D 的「是写坏了，还是算出来就不一样」）。
+
+    背景（`dev-docs/D_TRIGGER_ANALYSIS_2026-11-14.md` §2、#537）：
+    命中缓存的请求正确、**写新 KV** 的请求错 ⇒ 问题在写路径。但"写路径坏了"有两种可能：
+    ① 算出来的 KV 就已经不同；② 算出来相同、但写进 cache 时错位/覆盖。
+    本探针在 `_fused_qnorm_rope_kv_insert` **写入前**对 `kv`/`q` 求和取指纹：
+      * 同一 prompt 在「新实例」与「累计 ~1M token 后」两次指纹**相同** ⇒ 计算侧没问题，问题在写入；
+      * 两次指纹**不同** ⇒ 分歧发生在上游（注意：上游包含 mHC/专家/attention 输出）。
+
+    **只读、限流（默认前 8 次 prefill）、默认关**；CUDA graph 捕获期跳过（`.item()` 会同步）。
+    """
+    if os.environ.get("XIAOTU_DIAG_KVSUM") != "1":
+        return []
+    try:
+        import torch
+        from vllm.models.deepseek_v41.attention import DeepseekV4Attention as _A
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip kvsum diag shim: {type(exc).__name__}: {exc}")
+        return []
+    orig = getattr(_A, "_fused_qnorm_rope_kv_insert", None)
+    if orig is None or getattr(orig, "_xtu_kvsum_diag", False):
+        return []
+    try:
+        limit = int(os.environ.get("XIAOTU_DIAG_KVSUM_N", "8"))
+    except ValueError:
+        limit = 8
+    state = {"n": 0}
+
+    def _capturing() -> bool:
+        try:
+            return bool(torch.cuda.is_current_stream_capturing())
+        except Exception:  # noqa: BLE001
+            return True
+
+    @functools.wraps(orig)
+    def _fused(self, q, kv, positions, attn_metadata):
+        try:
+            if state["n"] < limit and not _capturing() and int(q.shape[0]) >= 1024:
+                with torch.no_grad():
+                    kvf = kv.detach().to(torch.float32)
+                    qf = q.detach().to(torch.float32)
+                    kv_abs = float(kvf.abs().sum().item())
+                    kv_sq = float((kvf * kvf).sum().item())
+                    q_abs = float(qf.abs().sum().item())
+                    # 只取前 8 个位置做“局部指纹”，避免整体统计掩盖个别错位
+                    kv_head = float(kvf[:8].abs().sum().item())
+                    pos_max = int(positions.max().item()) if hasattr(positions, "max") else -1
+                state["n"] += 1
+                _log(f"[kvsum] call={state['n']} q={int(q.shape[0])} pos_max={pos_max} "
+                     f"kv_abs={kv_abs:.4f} kv_sq={kv_sq:.4f} kv_head8={kv_head:.4f} q_abs={q_abs:.4f}")
+        except Exception:  # noqa: BLE001
+            pass
+        return orig(self, q, kv, positions, attn_metadata)
+
+    _fused._xtu_kvsum_diag = True
+    _A._fused_qnorm_rope_kv_insert = _fused
+    return ["DeepseekV4Attention._fused_qnorm_rope_kv_insert(kvsum-diag)"]
+
+
+def _install_topk_bounds_diag_shim() -> list[str]:
+    """探针：检查 decode 期 top-k 索引是否把**全局请求号**用于**被切片的块表**。
+
+    背景（`dev-docs/ROOT_CAUSE_CANDIDATE_TOPK_2026-11-15.md`）：
+    2026-11-14 16:28 的 `illegal memory access` 栈落在
+    `cache_utils.compute_global_topk_indices_and_lens`；调用点传的是
+    `attn_metadata.block_table[:num_decodes]`，而 `token_to_req_indices` 是**全局**请求号，
+    内核按 `req_idx * stride + block_indices` 无掩码读块表 ⇒ `req_idx >= 行数` 即越界。
+
+    本探针只做一件事：**记录/断言 `max(req_idx) < block_table 行数`**。
+    * `XIAOTU_DIAG_TOPK_BOUNDS=1`  记日志（限流，默认前 50 次，之后只记越界次数）；
+    * `XIAOTU_DIAG_TOPK_STRICT=1`  越界时直接抛错（用于“二值判定”，让问题立刻现形）。
+
+    ⚠️ `.item()` 有同步开销 ⇒ 默认关；诊断臂每次重启只跑一批。
+    """
+    if os.environ.get("XIAOTU_DIAG_TOPK_BOUNDS") != "1":
+        return []
+    try:
+        import torch  # noqa: F401
+        from vllm.models.deepseek_v41.common.ops import cache_utils as _cu
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip topk-bounds shim: {type(exc).__name__}: {exc}")
+        return []
+    orig = getattr(_cu, "compute_global_topk_indices_and_lens", None)
+    if orig is None or getattr(orig, "_xtu_topk_bounds", False):
+        return []
+    try:
+        limit = int(os.environ.get("XIAOTU_DIAG_TOPK_N", "50"))
+    except ValueError:
+        limit = 50
+    strict = os.environ.get("XIAOTU_DIAG_TOPK_STRICT") == "1"
+    state = {"n": 0, "bad": 0, "max_seen": -1, "min_rows": 1 << 30}
+
+    def _wrap(orig_fn):
+        @functools.wraps(orig_fn)
+        def _f(topk_indices, token_to_req_indices, block_table, block_size,
+               is_valid_token=None, *a, **k):
+            try:
+                rows = int(block_table.shape[0]) if hasattr(block_table, "shape") else -1
+                mx = -1
+                if token_to_req_indices is not None and getattr(token_to_req_indices, "numel", None) \
+                        and token_to_req_indices.numel() > 0:
+                    mx = int(token_to_req_indices.max().item())
+                if rows > 0:
+                    if mx > state["max_seen"]:
+                        state["max_seen"] = mx
+                    if rows < state["min_rows"]:
+                        state["min_rows"] = rows
+                    if mx >= rows:
+                        state["bad"] += 1
+                        _log(f"[topk-bounds] ⛔ 越界 read: max_req={mx} ≥ rows={rows} "
+                             f"(block_size={int(block_size)}) 累计 {state['bad']} 次")
+                        if strict:
+                            raise RuntimeError(
+                                f"[topk-bounds] req_idx 越界：max={mx} ≥ block_table 行数={rows}")
+                    elif state["n"] < limit:
+                        state["n"] += 1
+                        _log(f"[topk-bounds] ok call={state['n']} max_req={mx} rows={rows} "
+                             f"block_size={int(block_size)}")
+            except RuntimeError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+            return orig_fn(topk_indices, token_to_req_indices, block_table, block_size,
+                           is_valid_token, *a, **k)
+
+        _f._xtu_topk_bounds = True
+        return _f
+
+    applied: list[str] = []
+    wrapped = _wrap(orig)
+    _cu.compute_global_topk_indices_and_lens = wrapped
+    applied.append("cache_utils.compute_global_topk_indices_and_lens(topk-bounds)")
+    # 调用方是 `from … import compute_global_topk_indices_and_lens` ⇒ 必须同时替换其模块级引用
+    for _mod, _attr in (
+        ("vllm.models.deepseek_v41.nvidia.flashmla", "compute_global_topk_indices_and_lens"),
+        ("vllm.models.deepseek_v41.common.ops", "compute_global_topk_indices_and_lens"),
+    ):
+        try:
+            _m = __import__(_mod, fromlist=[_attr])
+            if getattr(_m, _attr, None) is orig:
+                setattr(_m, _attr, wrapped)
+                applied.append(f"{_mod.split('.')[-1]}.{_attr}(topk-bounds)")
+        except Exception:  # noqa: BLE001
+            continue
+    return applied
+
+
+def _install_topk_full_blocktable_fix() -> list[str]:
+    """**修复候选**：把被切片的块表还原成完整块表再交给 top-k 内核。
+
+    背景（`dev-docs/ROOT_CAUSE_CANDIDATE_TOPK_2026-11-15.md`）：
+    调用点传 `attn_metadata.block_table[:num_decodes]`，而 `token_to_req_indices` 是**全局**请求号；
+    内核按 `req_idx * stride + block_indices` 无掩码读行 ⇒ `req_idx >= 行数` 时越界。
+
+    修法：`block_table` 是切片视图时，用它的 `._base`（完整张量）传给内核
+    （`_base` 不存在则退回原样）。**默认关**，仅供 A/B 验证：`XIAOTU_FIX_TOPK_FULL_BT=1`。
+    """
+    if os.environ.get("XIAOTU_FIX_TOPK_FULL_BT") != "1":
+        return []
+    try:
+        from vllm.models.deepseek_v41.common.ops import cache_utils as _cu
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip topk-full-bt fix: {type(exc).__name__}: {exc}")
+        return []
+    orig = getattr(_cu, "compute_global_topk_indices_and_lens", None)
+    if orig is None or getattr(orig, "_xtu_topk_full_bt", False):
+        return []
+    state = {"n": 0, "wide": 0}
+
+    def _wrap(orig_fn):
+        @functools.wraps(orig_fn)
+        def _f(topk_indices, token_to_req_indices, block_table, block_size,
+               is_valid_token=None, *a, **k):
+            bt = block_table
+            try:
+                base = getattr(block_table, "_base", None)
+                if base is not None and hasattr(base, "shape") \
+                        and hasattr(block_table, "shape") \
+                        and base.shape[0] > block_table.shape[0]:
+                    bt = base
+                    state["wide"] += 1
+                if state["n"] < 5:
+                    state["n"] += 1
+                    _log(f"[topk-fix] call={state['n']} rows={int(block_table.shape[0])} "
+                         f"→ {int(bt.shape[0])} (放宽 {state['wide']} 次)")
+            except Exception:  # noqa: BLE001
+                bt = block_table
+            return orig_fn(topk_indices, token_to_req_indices, bt, block_size, is_valid_token, *a, **k)
+
+        _f._xtu_topk_full_bt = True
+        return _f
+
+    applied: list[str] = []
+    wrapped = _wrap(orig)
+    _cu.compute_global_topk_indices_and_lens = wrapped
+    applied.append("cache_utils.compute_global_topk_indices_and_lens(topk-fix)")
+    for _mod in ("vllm.models.deepseek_v41.nvidia.flashmla",
+                 "vllm.models.deepseek_v41.common.ops"):
+        try:
+            _m = __import__(_mod, fromlist=["compute_global_topk_indices_and_lens"])
+            if getattr(_m, "compute_global_topk_indices_and_lens", None) is orig:
+                _m.compute_global_topk_indices_and_lens = wrapped
+                applied.append(f"{_mod.split('.')[-1]}(topk-fix)")
+        except Exception:  # noqa: BLE001
+            continue
+    return applied
+
+
+def _install_gather_bounds_diag_shim() -> list[str]:
+    """探针：prefill gather（`dequantize_and_gather_k_cache`）的**索引不变量**。
+
+    背景（`dev-docs/ROOT_CAUSE_CANDIDATE_TOPK_2026-11-15.md` #9）：
+    2026-11-15 19:0x 的 `illegal memory access` 栈落在
+    `cache_utils.dequantize_and_gather_k_cache_triton` ← `flashmla._forward_prefill`。
+    内核里两处无掩码索引：
+
+    ```python
+    start_pos = seq_len - gather_len
+    pos = start_pos + i
+    block_in_seq = pos // cache_block_size
+    physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)   # 无掩码
+    ```
+
+    可检查的不变量（Python 侧，**每调用一次**，代价可忽略）：
+      1. `start_pos >= 0`（否则 `pos` 为负 ⇒ 负索引读块表）；
+      2. `max(block_in_seq) < block_table.shape[1]`（否则读穿行宽）。
+    `XIAOTU_DIAG_GATHER_BOUNDS=1` 开启；`XIAOTU_DIAG_GATHER_STRICT=1` 越界即抛错。
+    """
+    if os.environ.get("XIAOTU_DIAG_GATHER_BOUNDS") != "1":
+        return []
+    try:
+        from vllm.models.deepseek_v41.common.ops import cache_utils as _cu
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip gather-bounds shim: {type(exc).__name__}: {exc}")
+        return []
+    orig = getattr(_cu, "dequantize_and_gather_k_cache", None)
+    if orig is None or getattr(orig, "_xtu_gather_bounds", False):
+        return []
+    strict = os.environ.get("XIAOTU_DIAG_GATHER_STRICT") == "1"
+    state = {"n": 0, "bad": 0}
+
+    def _wrap(orig_fn):
+        @functools.wraps(orig_fn)
+        def _f(out, k_cache, seq_lens, gather_lens, block_table, block_size,
+               offset, use_fnuz=False, *a, **k):
+            try:
+                if hasattr(seq_lens, "numel") and seq_lens.numel() > 0 \
+                        and hasattr(block_table, "shape") and block_table.dim() == 2:
+                    sl = seq_lens.detach().to("cpu")
+                    width = int(block_table.shape[1])
+                    if gather_lens is not None and getattr(gather_lens, "numel", None) \
+                            and gather_lens.numel() > 0:
+                        gl = gather_lens.detach().to("cpu")
+                    else:
+                        gl = sl
+                    bs = max(1, int(block_size))
+                    start = (sl - gl)
+                    min_start = int(start.min().item()) if start.numel() else 0
+                    # 行内最大列号：floor((seq_len-1)/bs)
+                    max_col = int(((sl - 1).clamp(min=0) // bs).max().item()) if sl.numel() else 0
+                    problems = []
+                    if min_start < 0:
+                        problems.append(f"start_pos<0 (min={min_start})")
+                    if max_col >= width:
+                        problems.append(f"block_in_seq={max_col} ≥ 宽 {width}")
+                    # [xtu-blocktab-values] 取值合法性：块号必须 ∈ [0, k_cache.shape[0])
+                    if os.environ.get("XIAOTU_DIAG_BLOCKTAB_VALUES") == "1" and not problems:
+                        try:
+                            nrows = int(min(block_table.shape[0], sl.numel()))
+                            ncols = int(min(width, max_col + 1))
+                            if nrows > 0 and ncols > 0 and state.setdefault("bt", 0) < 200:
+                                state["bt"] = state["bt"] + 1
+                                rows = block_table[:nrows, :ncols].detach().to("cpu")
+                                mn = int(rows.min().item())
+                                mx = int(rows.max().item())
+                                nblk = int(k_cache.shape[0])
+                                if mn < 0 or mx >= nblk:
+                                    state["bad"] += 1
+                                    _log(f"[blocktab] ⛔ 块号越界 min={mn} max={mx} "
+                                         f"num_blocks={nblk} (rows={nrows} cols={ncols}) "
+                                         f"累计 {state['bad']} 次")
+                                    if strict:
+                                        raise RuntimeError(
+                                            f"[blocktab] 块号越界 min={mn} max={mx} nblk={nblk}")
+                                elif state["bt"] <= 5:
+                                    _log(f"[blocktab] ok call={state['bt']} min={mn} max={mx} "
+                                         f"num_blocks={nblk} rows={nrows} cols={ncols}")
+                        except RuntimeError:
+                            raise
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if problems:
+                        state["bad"] += 1
+                        _log(f"[gather-bounds] ⛔ {'; '.join(problems)} "
+                             f"(reqs={int(sl.numel())}, bs={bs}) 累计 {state['bad']} 次")
+                        if strict:
+                            raise RuntimeError(f"[gather-bounds] 越界风险：{problems}")
+                    elif state["n"] < 20:
+                        state["n"] += 1
+                        _log(f"[gather-bounds] ok call={state['n']} reqs={int(sl.numel())} "
+                             f"max_col={max_col} width={width} bs={bs}")
+            except RuntimeError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+            return orig_fn(out, k_cache, seq_lens, gather_lens, block_table,
+                           block_size, offset, use_fnuz, *a, **k)
+
+        _f._xtu_gather_bounds = True
+        return _f
+
+    applied: list[str] = []
+    wrapped = _wrap(orig)
+    _cu.dequantize_and_gather_k_cache = wrapped
+    applied.append("cache_utils.dequantize_and_gather_k_cache(gather-bounds)")
+    for _mod in ("vllm.models.deepseek_v41.nvidia.flashmla",
+                 "vllm.models.deepseek_v41.common.ops"):
+        try:
+            _m = __import__(_mod, fromlist=["dequantize_and_gather_k_cache"])
+            if getattr(_m, "dequantize_and_gather_k_cache", None) is orig:
+                _m.dequantize_and_gather_k_cache = wrapped
+                applied.append(f"{_mod.split('.')[-1]}(gather-bounds)")
+        except Exception:  # noqa: BLE001
+            continue
+    return applied
+
+
+def _install_marlin_lock_diag_shim() -> list[str]:
+    """探针：Marlin 专家**是否真被调用**，以及它拿到的 workspace 是否干净。
+
+    背景（台账 #620/#621/#623）：
+    * `PIN=0`（CPU 专家）⇒ 退化消失；`MARLIN=0`（GPU 专家仍开）⇒ 退化也消失
+      ⇒ 问题在 **Marlin 这条路径**；
+    * 但包 `get_marlin_workspace` **在热路径上不触发**（只在初始化取一次，共 36 次）
+      ⇒ 必须包**真正的调用点**。
+
+    本探针包 `MarlinExperts.apply`（以及 `BatchedMarlinExperts.apply`）：
+    * **计数**：证明稳态是否真的走 Marlin（若为 0，`MARLIN=0` 的好转就要另找解释）；
+    * 读 `workspace` 实参的 `abs().sum()`：非 0 ⇒ 锁没复位（脏锁假设成立）。
+
+    `XIAOTU_DIAG_MARLIN_LOCK=1` 开启；`XIAOTU_DIAG_MARLIN_N` 控上限（默认 300）。
+    """
+    if os.environ.get("XIAOTU_DIAG_MARLIN_LOCK") != "1":
+        return []
+    try:
+        import torch
+        from vllm.model_executor.layers.fused_moe.experts import marlin_moe as _mm
+    except Exception as exc:  # noqa: BLE001
+        _log(f"skip marlin-lock shim: {type(exc).__name__}: {exc}")
+        return []
+    try:
+        limit = int(os.environ.get("XIAOTU_DIAG_MARLIN_N", "300"))
+    except ValueError:
+        limit = 300
+    state = {"calls": 0, "dirty": 0}
+
+    def _inspect(ws) -> None:
+        try:
+            if state["calls"] >= limit:
+                return
+            if isinstance(ws, torch.Tensor) and ws.numel() > 0:
+                with torch.no_grad():
+                    abs_sum = float(ws.detach().to(torch.float32).abs().sum().item())
+                    mx = int(ws.detach().max().item())
+                if abs_sum != 0.0:
+                    state["dirty"] += 1
+                    _log(f"[marlin-call] ⛔ workspace 非零 abs_sum={abs_sum:.1f} max={mx} "
+                         f"(call={state['calls']}, 累计 {state['dirty']} 次)")
+                elif state["calls"] <= 10 or state["calls"] % 100 == 0:
+                    _log(f"[marlin-call] ok call={state['calls']} workspace 全零 len={ws.numel()}")
+            else:
+                _log(f"[marlin-call] call={state['calls']} 未传 workspace")
+        except Exception:  # noqa: BLE001
+            pass
+
+    applied: list[str] = []
+    for _cls_name in ("MarlinExperts", "BatchedMarlinExperts"):
+        _cls = getattr(_mm, _cls_name, None)
+        orig = getattr(_cls, "apply", None) if _cls is not None else None
+        if orig is None or getattr(orig, "_xtu_marlin_call", False):
+            continue
+
+        def _make(orig_fn, tag):
+            @functools.wraps(orig_fn)
+            def _apply(self, *a, **k):
+                state["calls"] += 1
+                ws = k.get("workspace")
+                if ws is None and a:
+                    for _x in a:
+                        if hasattr(_x, "numel") and hasattr(_x, "max") and getattr(_x, "dtype", None) is not None:
+                            try:
+                                if str(getattr(_x, "dtype", "")).startswith("torch.int"):
+                                    ws = _x
+                                    break
+                            except Exception:  # noqa: BLE001
+                                continue
+                if state["calls"] <= limit:
+                    _inspect(ws)
+                return orig_fn(self, *a, **k)
+
+            _apply._xtu_marlin_call = True
+            return _apply
+
+        try:
+            _cls.apply = _make(orig, _cls_name)
+            applied.append(f"{_cls_name}.apply(marlin-call)")
+        except Exception:  # noqa: BLE001
+            continue
+    if not applied:
+        _log("skip marlin-lock shim: 未找到 MarlinExperts.apply")
+    return applied
+
+
 def apply_mainline_shims() -> list[str]:
     """Idempotently install all shims; returns the list of things applied."""
     if not mixed_mode_enabled():
@@ -2183,6 +2940,14 @@ def apply_mainline_shims() -> list[str]:
         _install_engram_materialize_shim,
         _install_engram_ablate_shim,
         _install_ced_diag_shim,
+        _install_pc_diag_shim,
+        _install_attn_diag_shim,
+        _install_logits_diag_shim,
+        _install_kvsum_diag_shim,
+        _install_topk_bounds_diag_shim,
+        _install_topk_full_blocktable_fix,
+        _install_gather_bounds_diag_shim,
+        _install_marlin_lock_diag_shim,
         _install_ced_fastprefill_shim,
         _install_ced_slice_shim,
         _install_ced_kvinsert_shim,

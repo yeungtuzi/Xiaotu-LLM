@@ -55,9 +55,15 @@ def gpu_resident_layers() -> set[int]:
     这些层的专家权重**一次性**放进显存并常驻(不再每步走 CPU 引擎),因此它们
     贡献 0 往返、0 DRAM 权重流量;剩下的层仍在 CPU。对齐 lk-moe 的
     `LVLLM_GPU_RESIDENT_MOE_LAYERS`。默认空 = 全部走 CPU(与旧行为一致)。
+
+    显式关闭：空串、`none`、`off`、`disabled`、`false` 或裸 `0` ⇒ 全 CPU。
+    **只常驻 layer 0 请写 `0-0`**（裸 `0` 自 2026-11-03 起是“关闭”，
+    以修复旧实现把 `...=0` 误当成 layer 0 的问题）。
     """
     spec = os.environ.get("XIAOTU_MOE_GPU_RESIDENT_LAYERS", "").strip()
-    if not spec:
+    # 显式关闭写法必须与"未设置"分开:空串/none/off/disabled/0 都表示全 CPU。
+    # 旧实现把裸 "0" 当成 layer 0,导致 `...=0` 反而常驻了第 0 层。
+    if not spec or spec.lower() in {"none", "off", "disabled", "false", "0"}:
         return set()
     out: set[int] = set()
     for part in spec.split(","):
@@ -1038,9 +1044,11 @@ class CpuXiaotuMoE(nn.Module):
                     print(
                         f"[xiaotu] WARNING: draft layer {prefix} 被显式 "
                         f"XIAOTU_MOE_RESIDENT_DRAFT=1 强制常驻 GPU。"
-                        f"⛔ 2026-10-16 同口径实测它**比落 CPU 慢一倍、且比不开投机还慢**"
-                        f"(15.0 vs 30.1 vs 18.3 tok/s;真 agent 载荷/k=4/MBT=8192/TP=2/outlen=256)"
-                        f"⇒ 除非你正在复核该测量,否则请 unset 该变量。",
+                        f"⚠️ 2026-11-01 二次勘误: 15.0 vs 30.1 是【错误，不合逻辑】,"
+                        f"GPU 常驻臂代码有 bug, 对 GLM 也不成立; 修路径后重测。"
+                        f"ds41f A/B 仅证明接受率不变; +6.6% 是旧 GPU 内核/n=4/含预填, 不是速度结论;"
+                        f"新小 M 内核(B1099/B1100)未参与, 分组版正确性未过, 端到端待重测;"
+                        f"代价 +1.47GiB / KV -1.47GiB。",
                         flush=True,
                     )
             else:
@@ -1934,7 +1942,25 @@ class CpuXiaotuMoE(nn.Module):
                         print(f"[qlen] pass#{len(_dbg) // 43} "
                               f"qlen={sorted(set(_tail))} layers={len(_tail)}",
                               flush=True)
-            if _ov:
+            # ⭐⭐⭐【2026-11-13 修复】常驻层也必须为**下一层**发预取。
+            #   `_ov` 同时控制"本层用不用 slot"(`slot = self._slot if _ov else None`)，
+            #   所以**不能**直接去掉 `_ov` 里的 `not _resident`；这里单独判一次。
+            #   缺陷形态：`_ov = (not _resident) and ...` ⇒ 常驻层使 `_ov` 为 False
+            #   ⇒ 紧跟常驻层的那个**非常驻**层，其预取**永远没人发出**
+            #   ⇒ 它只能在 tile 循环里**同步装配**（实测 prod_w 60ms → 2228ms，37×）。
+            #   证据（`qfn_dlyr2`，真实层号）：12 个 `dlyr` 尖峰恰好 = 12 个常驻层 +1，12/12；
+            #   合计 31.90 s ≈ Σdlyr 的 99.9%。
+            #   `prefetch_gpu_weights` 对常驻的 `_nxt` 自身会早退 ⇒ 这里多发是安全的（幂等）。
+            #   回退：`XIAOTU_GPF_RESIDENT_PREFETCH_NEXT=0` ⇒ 与修复前逐字等价。
+            #   ⚠️【2026-11-13 实测结论】默认 **关**：同协议 A/B 显示开与关**无差异**
+            #   （逐层 total 均值 1153.7 vs 1158.8 ms，慢层占比 39% vs 40%）
+            #   ⇒ 常驻层的后继慢**不是**因为缺预取（见台账 §340），此假设已被否证。
+            #   保留代码仅为后续可能的复测（`XIAOTU_GPF_RESIDENT_PREFETCH_NEXT=1` 才生效），
+            #   符合"新代码默认关闭"的硬约束。
+            _pf_next = (os.environ.get("XIAOTU_GPU_PREFETCH_AHEAD", "1") == "1"
+                        and (not _resident
+                             or os.environ.get("XIAOTU_GPF_RESIDENT_PREFETCH_NEXT", "0") == "1"))
+            if _pf_next:
                 try:
                     _nxt = _LAYERS.get(extract_layer_index(self.prefix) + 1)
                 except Exception:

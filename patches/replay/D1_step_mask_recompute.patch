@@ -1,5 +1,5 @@
 --- a/vllm/v1/attention/ops/metadata.py	2026-11-10 10:02:05.983055834 +0800
-+++ b/vllm/v1/attention/ops/metadata.py	2026-11-10 12:32:30.697988227 +0800
++++ b/vllm/v1/attention/ops/metadata.py
 @@ -2,6 +2,8 @@
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  """Device-side request mapping and sparse indexer metadata."""
@@ -39,7 +39,7 @@
      do_not_specialize=[
          "num_reqs",
 --- a/vllm/v1/attention/backends/mla/sparse_swa.py	2026-11-10 10:02:05.983055834 +0800
-+++ b/vllm/v1/attention/backends/mla/sparse_swa.py	2026-11-10 12:32:30.689988008 +0800
++++ b/vllm/v1/attention/backends/mla/sparse_swa.py
 @@ -32,6 +32,7 @@
      get_dspark_swa_index_width,
  )
@@ -58,7 +58,7 @@
              return
          assert metadata.query_start_loc is not None
          assert metadata.seq_lens is not None
-@@ -840,6 +842,18 @@
+@@ -840,6 +842,22 @@
          assert metadata.decode_swa_lens is not None
          assert metadata.replay_start is not None
  
@@ -66,7 +66,11 @@
 +        # buffers every step: their padding differs from the dummy batch the
 +        # graph was captured with, so a cached copy maps padded tokens to the
 +        # wrong request (and the SWA readers then gather through stale slots).
-+        torch.ge(metadata.slot_mapping, 0, out=metadata.is_valid_token)
++        # 防御式切片：与 prefill 路径（本文件 build）一致 —— 那里也是把
++        # is_valid_token 切到 slot_mapping 的长度再写 out=，避免 slot_mapping
++        # 为某一前缀视图时 out= 形状不匹配（本身语义不变）。
++        _is_valid = metadata.is_valid_token[: metadata.slot_mapping.shape[0]]
++        torch.ge(metadata.slot_mapping, 0, out=_is_valid)
 +        compute_token_to_req_indices(
 +            metadata.query_start_loc,
 +            metadata.token_to_req_indices,

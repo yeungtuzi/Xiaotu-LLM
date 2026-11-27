@@ -29,6 +29,25 @@ import triton
 import triton.language as tl
 
 
+
+# ⛔ 确定性开关（2026-11-06）：`down_kernel_fp8` 用 `tl.atomic_add` 让**多个专家**
+#   竞争同一输出行 (grid=(E, H/BH)) ⇒ 累加顺序不定 ⇒ `temperature=0` 下输出不可复现
+#   （实测：同一 prompt 10 次出 3 种 tool_call 参数）。
+#   ⭐ 修法（最小侵入）：**串行 launch，每次只给一个专家** ⇒ 顺序由启动顺序保证。
+#   代价是 launch 数 ×E（性能不在本项目判据内）；默认**关闭**，用文件或 env 显式开启。
+#   ⛔ 与 decode_moe_fp8.py 一致，必须支持**文件**判据：环境变量传不到 worker。
+import os as _os_pf
+_PF_DET_FILE = "/tmp/xiaotu_prefill_det"
+PREFILL_DET = (_os_pf.environ.get("XIAOTU_PREFILL_DET", "0") == "1"
+               or _os_pf.path.exists(_PF_DET_FILE))
+
+# ⭐ 数值精度开关（2026-11-08）：本文件的 GEMM 原先把**激活与反量化权重都降到 bf16**
+#   再做 tl.dot（bf16 尾数 8 位），而 CPU 专家路径是 int8 对齐累加 ⇒ 两条路径的数值差
+#   足以让 fp8 KV 的码点差 ~8%，进而把长上下文的稀疏检索（top-k 边际仅 0.7%）抽签化。
+#   `XIAOTU_GPF_FP32_DOT=1` ⇒ tl.dot 用 **tf32**（fp32 输入，10 位尾数），其余不变，
+#   便于 A/B：默认关闭 ⇒ 行为与历史逐字一致。
+_FP32_DOT = _os_pf.environ.get("XIAOTU_GPF_FP32_DOT", "0") == "1"
+
 @triton.jit
 def _e4m3_uint8_to_f32(x):
     """uint8 里装的 E4M3 原始字节 -> float32（按位定义精确还原）。
@@ -136,6 +155,7 @@ def gate_up_kernel_fp8(
     BN: tl.constexpr,
     BK: tl.constexpr,
     NS: tl.constexpr,
+    FP32_DOT: tl.constexpr,
 ):
     """inter[g, 0:2I] = x[tok[g], :] @ dequant(w13)^T for one expert's rows.
 
@@ -168,8 +188,11 @@ def gate_up_kernel_fp8(
                 w13t_ptr + w_off
                 + (kk + tl.arange(0, BK))[:, None] * w13t_row_stride + n[None, :])
             sc = tl.load(s13t_ptr + s_off + (kk >> 7) * s13t_row_stride + n_blk)
-            b = (_e4m3_uint8_to_f32(b_u8) * sc).to(tl.bfloat16)
-            acc = tl.dot(a, b, acc)
+            b = _e4m3_uint8_to_f32(b_u8) * sc
+            if FP32_DOT:
+                acc = tl.dot(a.to(tl.float32), b, acc, input_precision="tf32")
+            else:
+                acc = tl.dot(a, b.to(tl.bfloat16), acc)
         tl.store(
             inter_ptr + g_rows[:, None] * inter_ld + n[None, :],
             acc.to(tl.bfloat16), mask=rmask[:, None])
@@ -190,6 +213,7 @@ def down_kernel_fp8(
     BK: tl.constexpr,
     NS: tl.constexpr,
     LIMIT: tl.constexpr,
+    FP32_DOT: tl.constexpr,
 ):
     """out[tok, :] += w * (silu_gate(gate) * up) @ dequant(w2)^T, per assignment."""
     pid_e = tl.program_id(0)
@@ -224,8 +248,11 @@ def down_kernel_fp8(
                 w2t_ptr + w_off
                 + (kk + tl.arange(0, BK))[:, None] * w2t_row_stride + h[None, :])
             sc = tl.load(s2t_ptr + s_off + (kk >> 7) * s2t_row_stride + h_blk)
-            b = (_e4m3_uint8_to_f32(b_u8) * sc).to(tl.bfloat16)
-            acc = tl.dot(act.to(tl.bfloat16), b, acc)
+            b = _e4m3_uint8_to_f32(b_u8) * sc
+            if FP32_DOT:
+                acc = tl.dot(act.to(tl.float32), b, acc, input_precision="tf32")
+            else:
+                acc = tl.dot(act.to(tl.bfloat16), b.to(tl.bfloat16), acc)
         tl.atomic_add(
             out_ptr + toks[:, None] * out_ld + h[None, :],
             acc * wts[:, None], mask=rmask[:, None], sem="relaxed")
@@ -488,8 +515,21 @@ def kmajor_from_engine_shards_fp8(engine, device, hidden: int, inter: int,
     return w13t, s13t, w2t, s2t
 
 
+# ⭐⭐⭐【2026-11-13 B1102】**常驻层输出缓冲复用**（优化臂，默认关闭）。
+#   动机（§478）：`[xtu-vram]` 遥测显示稳态 `reserved=69.1/79.9 GB`、`frag` 从 3.85 涨到 **16.12 GB**、
+#   仅剩 **9 GB** 空闲，而 `moe_reuse(_BUF_MOE)=0 GiB/0 块`（复用机制存在但没被用）。
+#   ⇒ 常驻层每次 `torch.zeros((T,H))` = **157 MB 新分配**；在 16 GB 碎片里找不到块时，
+#     分配器会 `synchronize() + 释放缓存块 + 重试`（代码注释 B1101 原文）⇒ **秒级停顿**，
+#     且被记在**紧随其后的流式层**的 `bounds` 里（吸收）⇒ 正是那 9 个"常驻→流式"切换点。
+#   本开关：按 `(T,H,device)` 复用一块模块级缓冲，只做 `zero_()`（就地清零）⇒ **稳态零分配**。
+#   ⇒ 只去掉"分配"，不去掉"清零"；内核是累加语义 ⇒ 清零仍必需 ✓
+#   `XIAOTU_GPF_RESIDENT_REUSE_OUT=1` 打开；**默认 0（行为与之前逐字一致）** ✓
+_RES_OUT = {}
+
+
 def gpu_moe_layer_fp8(x, topk_ids, topk_weights, w13t, s13t, w2t, s2t,
                       H: int, I: int, K: int, *, device,
+                      out=None,
                       swiglu_limit: float = 0.0,
                       bm: int = int(os.environ.get("XIAOTU_GPF_GEMM_BM", 64)),
                       bn: int = int(os.environ.get("XIAOTU_GPF_GEMM_BN", 64)),
@@ -532,7 +572,24 @@ def gpu_moe_layer_fp8(x, topk_ids, topk_weights, w13t, s13t, w2t, s2t,
     T = x.shape[0]
     E = int(w13t.shape[0])
     tok, wts, seg_start, A = _build_segmentation(topk_ids, topk_weights, E, device)
-    out = torch.zeros((T, H), dtype=torch.float32, device=device)
+    # ⭐【B1102】`XIAOTU_GPF_RESIDENT_REUSE_OUT=1` ⇒ 复用模块级缓冲（稳态零分配）；
+    #   默认 0 ⇒ 逐字走原来的 `torch.zeros`（行为不变）✓
+    if out is None:
+        if os.environ.get("XIAOTU_GPF_RESIDENT_REUSE_OUT") == "1":
+            _key = (int(T), int(H), str(device))
+            # alloc-audit: bounded _RES_OUT（按 (T,H,device) 缓存驻留输出缓冲；上限 = 进程内出现过的形状数，
+            #   且仅当 XIAOTU_GPF_RESIDENT_REUSE_OUT=1 时启用，默认关）
+            _o = _RES_OUT.get(_key)
+            if _o is None:
+                _o = torch.zeros((T, H), dtype=torch.float32, device=device)
+                _RES_OUT[_key] = _o
+            else:
+                _o.zero_()
+            out = _o
+        else:
+            out = torch.zeros((T, H), dtype=torch.float32, device=device)
+    else:
+        out.zero_()          # 调用方传入 ⇒ 累加语义要求先清零 ✓
     if T == 0 or K == 0:
         return out
     inter = _buf("inter", (A, 2 * I), device, torch.bfloat16, bucket_rows=True)
@@ -540,15 +597,26 @@ def gpu_moe_layer_fp8(x, topk_ids, topk_weights, w13t, s13t, w2t, s2t,
         x, x.stride(0), tok, seg_start,
         w13t, w13t.stride(1), s13t, s13t.stride(1),
         inter, inter.stride(0), w13t.stride(0), s13t.stride(0),
-        H=H, BM=bm, BN=bn, BK=bk, NS=ns, num_warps=warps,
+        H=H, BM=bm, BN=bn, BK=bk, NS=ns, FP32_DOT=_FP32_DOT, num_warps=warps,
     )
-    down_kernel_fp8[(E, triton.cdiv(H, bh))](
-        inter, inter.stride(0), tok, wts, seg_start,
-        w2t, w2t.stride(1), s2t, s2t.stride(1),
-        out, out.stride(0), w2t.stride(0), s2t.stride(0),
-        H=H, I=I, BM=bm, BH=bh, BK=bk, NS=ns, LIMIT=float(swiglu_limit),
-        num_warps=warps,
-    )
+    if PREFILL_DET:
+        for _ei in range(E):
+            down_kernel_fp8[(1, triton.cdiv(H, bh))](
+                inter, inter.stride(0), tok, wts, seg_start[_ei:_ei + 2],
+                w2t[_ei], w2t.stride(1), s2t[_ei], s2t.stride(1),
+                out, out.stride(0), w2t.stride(0), s2t.stride(0),
+                H=H, I=I, BM=bm, BH=bh, BK=bk, NS=ns, LIMIT=float(swiglu_limit),
+                FP32_DOT=_FP32_DOT,
+                num_warps=warps,
+            )
+    else:
+        down_kernel_fp8[(E, triton.cdiv(H, bh))](
+            inter, inter.stride(0), tok, wts, seg_start,
+            w2t, w2t.stride(1), s2t, s2t.stride(1),
+            out, out.stride(0), w2t.stride(0), s2t.stride(0),
+            H=H, I=I, BM=bm, BH=bh, BK=bk, NS=ns, LIMIT=float(swiglu_limit),
+            FP32_DOT=_FP32_DOT, num_warps=warps,
+        )
     return out
 
 
@@ -689,33 +757,118 @@ def _host_km_fill(engine, device, H: int, I: int, e0: int, e1: int, w13t, w2t):
             return True
         cr13, c13 = int(geo["w13_crows"]), int(geo["w13_cbytes"])
         cr2, c2 = int(geo["w2_crows"]), int(geo["w2_cbytes"])
-        for which, node in ((0, n) for n in range(ns)):
-            pass
-        for n in range(ns):
-            ptr = int(engine.hostbuf_ptr(0, n))
-            key = (ptr, 0, n, int(e0), Et)
-            t = _HOST_KM_CACHE.get(key)
-            if t is None:
+        # ⭐⭐⭐【2026-11-05 B1031】**整块连续写**,不再是逐 node 三块切片。
+        #   实测(`scripts/musa/probe_kmaj_ring_contig.py`)同形状 150 MiB:
+        #     三块切片 `w13t[:, :, c0:c0+cr13].copy_(...)` = 58.41 ms => 2.51 GiB/s ✗
+        #     单次连续写 `w13t[:, :].copy_(full)`          =  2.75 ms => 53.34 GiB/s ✓
+        #     ⇒ **21.3×**。原因:切片版中间维 stride=2I(1280B)而每次只写 cr13=320B 连续段,
+        #       DMA 引擎在 320B/1280B 的间隙上反复起停,PCIe 有效带宽掉到 4.7%。
+        #   数值等价已由 `scripts/test_host_kmajor_ring_equiv.py` 逐字节对拍 PASS ✓
+        #   缓存键仍是 (源指针, which, e0, Et),但**值改为整块连续 tile**,命中即整块一次 H2D。
+        # ⛔ 缓存键必须含**源指针**：每层是一个独立 MOE 实例、host 分片指针各不相同。
+        #   若只按 (e0, Et) 缓存，第 2 层的同一 tile 会命中第 1 层的数据 ⇒ **静默错** ✗
+        #   （这是本轮改动的自查发现项，已比原实现更严格：原键含 ptr 但按 node 存）
+        ptrs13 = tuple(int(engine.hostbuf_ptr(0, n)) for n in range(ns))
+        ptrs2 = tuple(int(engine.hostbuf_ptr(1, n)) for n in range(ns))
+        # ⭐⭐⭐【2026-11-05 B1032】按环布局分两条装配路径，**步长连续性是唯一判据**。
+        #   实测(`scripts/musa/probe_host_fill_stages.py`, 单 tile Et=48 H=2560 I=640 ns=2):
+        #     A torch.empty(157MB host) :   0.1 ms
+        #     B K-major 转置写入        : 144.6 ms  <-- 只有 1.09 GB/s，**冷路径的真凶**
+        #     C .pin_memory()           :  24.3 ms
+        #     D H2D 连续                :   3.9 ms
+        #   根因与 GPU 侧那次(§9.29)同一个: K-major 环的末维是 2I=1280，
+        #   写入 `h13[:, :, c0:c0+cr13]` 的连续段只有 cr13=320 B、步长 1280 B
+        #   ⇒ 每 320 B 就断一次，CPU 带宽掉到 1.09 GB/s ✗
+        #   N-major 环(`W13TN=1`)的末维是 H ⇒ 写入 `h13[:, c0:c0+cr13, :]`
+        #   对每个专家是一整段 cr13*H = 819 KB 的连续块 ⇒ 纯 memcpy ✓
+        #   ⛔ 两条路径的**语义必须完全一致**（谁也不是"近似"）：都按 §B916 的
+        #     `[E,H,2I]` / `[E,I,H]` 专家切片语义装配，只是最终落盘维度顺序不同。
+        # ⛔⛔【2026-11-05 B1034 自查修正】**布局必须从目标张量形状推断，不能只看 env**。
+        #   事故：`expert_pool` 用它自己的 **K-major** plane 调本函数，
+        #   而 `XIAOTU_GPF_W13TN=1` 只描述**环**的布局 ⇒ 按 env 建出的 h13 是 N-major,
+        #   目标却是 K-major ⇒
+        #   `RuntimeError: The expanded size of the tensor (1280) must match the existing
+        #    size (2560) at non-singleton dimension 2. Target [1,2560,1280] vs [1,1280,2560]`
+        #   ⇒ 整个 expert_pool 槽装载失败、引擎启动即崩。
+        #   两者形状可判别: K-major `(Et,H,2I)` / N-major `(Et,2I,H)`，H=2560 ≠ 2I=1280 ✓
+        if H == 2 * I:      # 退化情形：两种布局形状相同 ⇒ 形状判别失效，回退 env
+            _tn13, _tn2 = _w13tn(), _w2tn()
+        else:
+            _tn13 = (int(w13t.shape[1]) == 2 * I and int(w13t.shape[2]) == H)
+            _tn2 = (int(w2t.shape[1]) == H and int(w2t.shape[2]) == I)
+        key13 = (ptrs13, 0, int(e0), Et, _tn13)
+        h13 = _HOST_KM_CACHE.get(key13)
+        if h13 is None:
+            # ⭐ 直接分配 pinned(实测 17.5 ms)，不走 `empty(); pin_memory()`(24.3+6.3 ms)
+            if _tn13:
+                h13 = _t.empty((Et, 2 * I, H), dtype=_t.uint8, pin_memory=True)
+            else:
+                h13 = _t.empty((Et, H, 2 * I), dtype=_t.uint8, pin_memory=True)
+            for n in range(ns):
+                ptr = int(engine.hostbuf_ptr(0, n))
                 nb = Et * 2 * c13
                 arr = _np.ctypeslib.as_array(
                     (ctypes.c_uint8 * nb).from_address(ptr + int(e0) * 2 * c13))
-                t = _t.from_numpy(arr).view(Et, 2, cr13, H).permute(0, 3, 1, 2).contiguous()
-                t = t.pin_memory()
-                _HOST_KM_CACHE[key] = t
-            w13t[:, :, n * cr13:(n + 1) * cr13].copy_(t[:, :, 0, :])
-            w13t[:, :, I + n * cr13:I + (n + 1) * cr13].copy_(t[:, :, 1, :])
-        for n in range(ns):
-            ptr = int(engine.hostbuf_ptr(1, n))
-            key = (ptr, 1, n, int(e0), Et)
-            t = _HOST_KM_CACHE.get(key)
-            if t is None:
+                t = _t.from_numpy(arr).view(Et, 2, cr13, H)
+                c0 = n * cr13
+                if _tn13:
+                    # N-major：每专家 cr13*H 连续 ⇒ 大块 memcpy
+                    h13[:, c0:c0 + cr13, :].copy_(t[:, 0])
+                    h13[:, I + c0:I + c0 + cr13, :].copy_(t[:, 1])
+                else:
+                    v = t.permute(0, 3, 1, 2)
+                    h13[:, :, c0:c0 + cr13].copy_(v[:, :, 0, :])
+                    h13[:, :, I + c0:I + c0 + cr13].copy_(v[:, :, 1, :])
+            _HOST_KM_CACHE[key13] = h13
+        # ⭐⭐【2026-11-05 B1035】HOST_KM 路径此前**没有任何 GPU event 覆盖这次 H2D** ——
+        #   逐 node 的 `km13_dma` 事件在 `range(0 if _host_km else ns)` 里被整段跳过。
+        #   结果："主流事件 span 66 ms vs 墙钟 590 ms" 那 524 ms 的缺口一直无法归因。
+        #   这里补一对事件（默认 `_evt_new()` 返回 None ⇒ 零开销、行为不变）✓
+        _hd_a = _evt_new()
+        if _hd_a is not None:
+            _hd_a.record()
+        w13t[:, :].copy_(h13)
+        _hd_b = _evt_new()
+        if _hd_b is not None:
+            _hd_b.record()
+            _evt_add("hostkm_dma13", _hd_a, _hd_b)
+        # ⭐⭐【2026-11-05 B1036】**口径定案用计数器**：只靠 event 无法区分
+        #   "每层只采到 1 个 tile" 与 "每层就 1 次调用" —— 本处直接数**调用次数**与**字节数**，
+        #   与 `_PH["lwa_*"]` 一起按层打印，二者一比即知 event 是不是只覆盖了 1/n。
+        if os.environ.get("XIAOTU_GPF_HK_COUNT") == "1":
+            _PH["hk_n13"] = _PH.get("hk_n13", 0) + 1
+            _PH["hk_b13"] = _PH.get("hk_b13", 0) + int(h13.numel())
+
+        key2 = (ptrs2, 1, int(e0), Et, _tn2)
+        h2 = _HOST_KM_CACHE.get(key2)
+        if h2 is None:
+            if _tn2:
+                h2 = _t.empty((Et, H, I), dtype=_t.uint8, pin_memory=True)
+            else:
+                h2 = _t.empty((Et, I, H), dtype=_t.uint8, pin_memory=True)
+            for n in range(ns):
+                ptr = int(engine.hostbuf_ptr(1, n))
                 nb = Et * c2
                 arr = _np.ctypeslib.as_array(
                     (ctypes.c_uint8 * nb).from_address(ptr + int(e0) * c2))
-                t = _t.from_numpy(arr).view(Et, cr2, I).permute(0, 2, 1).contiguous()
-                t = t.pin_memory()
-                _HOST_KM_CACHE[key] = t
-            w2t[:, :, n * cr2:(n + 1) * cr2].copy_(t)
+                t = _t.from_numpy(arr).view(Et, cr2, I)
+                c0 = n * cr2
+                if _tn2:
+                    h2[:, c0:c0 + cr2, :].copy_(t)
+                else:
+                    h2[:, :, c0:c0 + cr2].copy_(t.permute(0, 2, 1))
+            _HOST_KM_CACHE[key2] = h2
+        _hd2_a = _evt_new()
+        if _hd2_a is not None:
+            _hd2_a.record()
+        w2t[:, :].copy_(h2)
+        _hd2_b = _evt_new()
+        if _hd2_b is not None:
+            _hd2_b.record()
+            _evt_add("hostkm_dma2", _hd2_a, _hd2_b)
+        if os.environ.get("XIAOTU_GPF_HK_COUNT") == "1":
+            _PH["hk_n2"] = _PH.get("hk_n2", 0) + 1
+            _PH["hk_b2"] = _PH.get("hk_b2", 0) + int(h2.numel())
         return True
     except Exception as exc:  # noqa: BLE001
         print("[gpf-hostkm] failed: %r" % (exc,), flush=True)
@@ -942,7 +1095,7 @@ def _decode_blk_default() -> int:
     默认值保持 4096（与历史一致）⇒ **不开这个 env 时行为完全不变** ✓
     """
     try:
-        v = int(_os.environ.get("XIAOTU_GPF_DECODE_BLK", "4096"))
+        v = int(os.environ.get("XIAOTU_GPF_DECODE_BLK", "4096"))
     except Exception:      # noqa: BLE001
         return 4096
     return v if v >= 512 else 4096
@@ -950,7 +1103,7 @@ def _decode_blk_default() -> int:
 
 def _decode_warps_default() -> int:
     try:
-        v = int(_os.environ.get("XIAOTU_GPF_DECODE_WARPS", "8"))
+        v = int(os.environ.get("XIAOTU_GPF_DECODE_WARPS", "8"))
     except Exception:      # noqa: BLE001
         return 8
     return v if v in (1, 2, 4, 8, 16, 32) else 8
@@ -1021,6 +1174,105 @@ _EV = {"pend": [], "acc": {}, "n_s": 0, "bad": False, "sample": False}
 # 由 `_gmlet_impl` 在层开始时一次性 `.tolist()` 得到（那一次同步本来就有），
 # 于是 `_bmm_chunk` 里就**不必**再为 `R`/`avg` 各做一次 `.item()`. ⭐
 _SC = {"bounds": None}
+_TL = {"n": 0}      # TLAYER 的层序号计数器
+
+# ⭐⭐⭐【2026-11-05 B1039】§9.68 已证：那几秒停顿 `dev`≈0、`host`=全部 ⇒ **纯主机侧**。
+#   主机侧能长时间持 GIL 的只有两类：Python 循环 GC、以及另一个线程的长 CPU 工作。
+#   这里给 GC 计时（`gc.callbacks` 的 start/stop 各触发一次，用墙钟差累计）。
+_GCS = {"t": 0.0, "n": 0, "t0": None, "on": False}
+
+# ⭐⭐⭐【2026-11-05 B1041】**停顿期间自动 dump 所有线程栈**。
+#   §9.76 已证：主机侧全部常规候选都被排除，只剩"主线程被运行时锁挡住"。
+#   但 `dev` 判别器对"等锁"是钝的（两次 record 都排在锁后面 ⇒ 设备时间自然为 0），
+#   所以必须直接看**卡在哪个 C 帧**上。
+#   做法：主线程在 tolist 前记一个时间戳；后台 watchdog 每 200 ms 检查一次，
+#   超过 `XIAOTU_GPF_STACK_WD` 秒（默认 0.8）就 dump 全线程栈。
+#   栈会进 stderr ⇒ 容器日志 ⇒ 直接可读。默认关闭（`XIAOTU_GPF_STACK_WD=0`）。
+_WDP = {"t0": None, "on": False, "th": None, "n": 0, "lim": 0.8}
+
+# ⭐⭐⭐【2026-11-05 B1042】`seg_start.tolist()` 的秒级阻塞（§9.78）。
+#   证据链：栈 dump 卡在 line 2178 的 tolist C 调用内；而独立 probe 里
+#   513 个 int32 的 `.tolist()` 只有 **0.12 ms**（侧流有排队 DMA、2 万小 tensor 存活也是 0.12 ms）。
+#   引擎与 probe 的差别：引擎已有约 87 GB 的 pinned 缓存（`_HOST_KM_CACHE`），
+#   而 `.tolist()` 内部的 `.cpu()` **每次都要新分配一块 pinned 暂存**（`cudaHostAlloc`）。
+#   probe 的 A4「预分配 pinned + copy_ + tolist」= **0.006 ms**，快 20 倍且完全不碰分配器。
+#   ⇒ 这里就按 A4 写：复用一块模块级 pinned 缓冲，`copy_` 做 D2H，再 tolist。
+#   `XIAOTU_GPF_BOUNDS_PIN=1` 打开；默认 0（行为与之前逐字一致）。
+_BP = {"buf": None, "n": 0}
+
+# ⭐⭐⭐【2026-11-05 B1043】**层间间隔**：上一层 MoE 结束 → 本层 MoE 开始 之间的墙钟。
+#   动机(§9.80)：`bounds` 是每层 MoE 的**入口**同步，它等的是"上一层排进设备的全部工作"。
+#   而上一层除了 MoE 还有 **attention**（不在本函数里）⇒ 如果 attention 很慢，
+#   它的耗时会被**全额记到下一层的 `bounds` 头上**。
+#   这个 `gap` 一量，就能判定：`bounds` 到底是"MoE 内部的问题"还是"在等上一层的 attention"。
+_GAP = {"t": None}
+
+# ⭐⭐⭐【2026-11-05 B1046】把"MoE 之间的 GPU 时间"明确归因出来（§9.87）。
+#   层末记一个 event（**不同步**），下一层入口再记一个，等 `bounds` 的同步把两者都完成之后，
+#   两者之差就是 **attention 等 MoE 之外模块的 GPU 时间**。
+_AEP = {"ev": None}
+_PROF_ERR = {"done": False}      # profiler 挂载失败只报一次，避免刷屏
+
+# ⭐⭐⭐【2026-11-13 B1101】分配器压力直读（仅诊断）。
+#   动机：稳态下 `bounds` 呈 **0.47 + k×2.67 s** 的等差量子化，且三个连续请求的
+#   `bounds` 合计**单调下降**（59.5 → 51.5 → 43.4 s）⇒ 像"状态越跑越好"，不像纯设备计算。
+#   PyTorch 分配器在申请失败时会 `synchronize()` + 释放缓存块 + 重试，
+#   `num_alloc_retries` 正是这个动作的计数器 ⇒ 若它的**增量**与 `bounds` 同步跳变，
+#   则"分配器重试"就是那几十秒的真凶，修法明确（按最大 T 预分配、永不在稳态申请）。
+#   纯读取，且只在 `XIAOTU_GPF_TLAYER=1` 时执行 ⇒ 默认零开销、行为逐字不变。
+_MEMST = {"ret": 0}
+
+
+def _stack_wd_loop():
+    # alloc-audit: bounded _WDP：常量键计时窗口（lim/on/th/n/t0），键集合固定，不随 shape 增长
+    import faulthandler as _fh
+    import time as _t
+    while True:
+        _t.sleep(0.2)
+        _s0 = _WDP["t0"]
+        if _s0 is None:
+            continue
+        if _t.perf_counter() - _s0 > _WDP["lim"] and _WDP["n"] < 6:
+            _WDP["n"] += 1
+            print("[gpf-wd] ⏱ 主线程在 tolist 里已阻塞 > %.1f s，dump 全线程栈 #%d"
+                  % (_WDP["lim"], _WDP["n"]), flush=True)
+            try:
+                _fh.dump_traceback(all_threads=True)
+            except Exception:      # noqa: BLE001
+                pass
+
+
+def _stack_wd_arm():
+    # alloc-audit: bounded _WDP：常量键计时窗口（lim/on/th/n/t0），键集合固定，不随 shape 增长
+    """由 `_gmlet_impl` 在 TLAYER 打开时调用一次。"""
+    if _WDP["on"]:
+        return
+    import os as _wos
+    try:
+        _lim = float(_wos.environ.get("XIAOTU_GPF_STACK_WD", "0") or 0)
+    except Exception:      # noqa: BLE001
+        _lim = 0.0
+    if _lim <= 0:
+        return
+    import threading as _th
+    _WDP["lim"] = _lim
+    _WDP["on"] = True
+    _t = _th.Thread(target=_stack_wd_loop, daemon=True)
+    _WDP["th"] = _t
+    _t.start()
+
+
+def _gc_start(_phase, _info):
+    # alloc-audit: bounded _GCS：常量键计时累计（t0/t/n/on），键集合固定
+    _GCS["t0"] = _GCS["t0"] or __import__("time").perf_counter()
+
+
+def _gc_stop(_phase, _info):
+    # alloc-audit: bounded _GCS：常量键计时累计（t0/t/n/on），键集合固定
+    if _GCS["t0"] is not None:
+        _GCS["t"] += __import__("time").perf_counter() - _GCS["t0"]
+        _GCS["n"] += 1
+        _GCS["t0"] = None
 
 
 def _ln_is_stat(ln: str) -> bool:
@@ -1230,10 +1482,23 @@ def _grouped_chunk(x, tok_all, wts_all, seg_start, e0, e1, w13_bf, w2_bf, H, I, 
     if r1 <= r0:
         return
     import time as _gt
+    # ⭐ 2026-11-05：grouped 路径**补 5 个事件**（gather/bmm1/act/bmm2/scatter）。
+    #   为什么必须补（台账 §9.8）：`c_gather/c_bmm1/...` 只存在于 `_bmm_chunk`（非 grouped），
+    #   而当前跑的是 BMM_MODE=grouped ⇒ 计算走本函数 ⇒ **一行事件都没有**，
+    #   于是"每层 470–2280 ms 不在主流时间轴上"无法归因。
+    #   沿用 `_evt_new/_evt_add` 现有 idiom：采样门 + 非阻塞 harvest，
+    #   `XIAOTU_GPF_EVT` 未开时 `_evt_new()` 直接返回 None ⇒ **零开销、行为逐字不变** ✓
+    _g_a = _evt_new()
+    if _g_a is not None:
+        _g_a.record()
     _tg = _gt.perf_counter()
     rows = tok_sorted[r0:r1].long()
     gx = x[rows]
     _ph_add("gather", _gt.perf_counter() - _tg)
+    _g_b = _evt_new()
+    if _g_b is not None:
+        _g_b.record()
+        _evt_add("c_gather", _g_a, _g_b)
     # grouped_mm 的 offs 是每个专家的【结束行号】，长度 = batch；零计数专家不能留重复值。
     keep = None
     if cnt is not None and any(c == 0 for c in cnt):
@@ -1266,24 +1531,52 @@ def _grouped_chunk(x, tok_all, wts_all, seg_start, e0, e1, w13_bf, w2_bf, H, I, 
         w13 = w13.reshape(_neff, 2 * I, H).transpose(1, 2)
     if _w2tn():
         w2 = w2.reshape(_neff, H, I).transpose(1, 2)
+    _b1_a = _evt_new()
+    if _b1_a is not None:
+        _b1_a.record()
     _tg = _gt.perf_counter()
     gu = _t._grouped_mm(gx, w13, offs=offs)
     _ph_add("bmm1", _gt.perf_counter() - _tg)
+    _b1_b = _evt_new()
+    if _b1_b is not None:
+        _b1_b.record()
+        _evt_add("c_bmm1", _b1_a, _b1_b)
     g, u = gu[..., :I], gu[..., I:]
     lim = float(getattr(_moe_tile_launch_bmm, "limit", 0.0))
+    _ac_a = _evt_new()
+    if _ac_a is not None:
+        _ac_a.record()
     _ta = _gt.perf_counter()
     if lim > 0.0:
         g = _t.clamp(g, max=lim)
         u = _t.clamp(u, min=-lim, max=lim)
     act = (g * _t.sigmoid(g)) * u
     _ph_add("act", _gt.perf_counter() - _ta)
+    _ac_b = _evt_new()
+    if _ac_b is not None:
+        _ac_b.record()
+        _evt_add("c_act", _ac_a, _ac_b)
+    _b2_a = _evt_new()
+    if _b2_a is not None:
+        _b2_a.record()
     _tb = _gt.perf_counter()
     dn = _t._grouped_mm(act, w2, offs=offs)
     _ph_add("bmm2", _gt.perf_counter() - _tb)
+    _b2_b = _evt_new()
+    if _b2_b is not None:
+        _b2_b.record()
+        _evt_add("c_bmm2", _b2_a, _b2_b)
+    _sc_a = _evt_new()
+    if _sc_a is not None:
+        _sc_a.record()
     _ts = _gt.perf_counter()
     w = w_sorted[r0:r1].to(_t.float32)
     out.index_add_(0, rows, dn.to(_t.float32) * w[:, None])
     _ph_add("scatter", _gt.perf_counter() - _ts)
+    _sc_b = _evt_new()
+    if _sc_b is not None:
+        _sc_b.record()
+        _evt_add("c_scatter", _sc_a, _sc_b)
     _ph_tick()
 
 def _moe_tile_launch_bmm(x, tok_all, wts_all, seg_start, e0, e1,
@@ -1576,6 +1869,8 @@ def _bnd_pin_like(seg_start):
     与 `_FP8_BUF` 修掉的是同一个 bug（该支漏改）。
     现在：容量 2 的幂上行、只有 dtype 进 key；返回 `buf[:n]` 视图。
     """
+    import torch as _t      # ⭐ 2026-11-05：原来缺这行 ⇒ 只在 BOUNDS_PIPE 开启时才会
+                            #   NameError，又被外层 `except Exception` 吞掉 ⇒ 静默退化成同步路径
     n = int(seg_start.numel())
     key = str(seg_start.dtype)
     b = _PIN_BND.get(key)
@@ -1593,6 +1888,7 @@ def _bnd_pin_like(seg_start):
 
 
 def _d2h_stream(device):
+    import torch as _t      # ⭐ 同上：缺这行会让 BOUNDS_PIPE 静默失效
     key = str(device)
     st = _D2H_STREAM.get(key)
     if st is None:
@@ -1654,6 +1950,12 @@ def _bmm_bufs(ne: int, H: int, I: int, device):
 def _moe_tile_launch_fp8(x, tok, wts, seg_local, w13_t, s13_t, w2_t, s2_t,
                          inter_view, out, H, I, *, BM, BN, BK, BH, NS, NW,
                          LIMIT: float = 0.0):
+    try:
+        from vllm_xiaotu_moe.gpu_prefill import _state_dbg as _sd
+        _sd("fp8tile", int(x.shape[0]))
+    except Exception:
+        pass
+
     """按【专家 tile】发一次 FP8 gate_up + down(内核**零改动**,只传视图)。
 
     与 `gpu_prefill._moe_tile_launch` 同一条理由:`pid_e` 只经 `seg_ptr` 与专家 stride
@@ -1678,20 +1980,39 @@ def _moe_tile_launch_fp8(x, tok, wts, seg_local, w13_t, s13_t, w2_t, s2_t,
         x, x.stride(0), tok, seg_local,
         w13_t, w13_t.stride(1), s13_t, s13_t.stride(1),
         inter_view, inter_view.stride(0), W13_E, S13_E,
-        H=H, BM=BM, BN=BN, BK=BK, NS=NS, num_warps=NW,
+        H=H, BM=BM, BN=BN, BK=BK, NS=NS, FP32_DOT=_FP32_DOT, num_warps=NW,
     )
-    down_kernel_fp8[(E_t, triton.cdiv(H, BH))](
-        inter_view, inter_view.stride(0), tok, wts, seg_local,
-        w2_t, w2_t.stride(1), s2_t, s2_t.stride(1),
-        out, out.stride(0), W2_E, S2_E,
-        H=H, I=I, BM=BM, BH=BH, BK=BK, NS=NS, LIMIT=LIMIT, num_warps=NW,
-    )
+    if PREFILL_DET:
+        # 串行：每次一个专家，atomic_add 无竞争 ⇒ 顺序确定
+        for _ei in range(E_t):
+            down_kernel_fp8[(1, triton.cdiv(H, BH))](
+                inter_view, inter_view.stride(0), tok, wts, seg_local[_ei:_ei + 2],
+                w2_t[_ei], w2_t.stride(1), s2_t[_ei], s2_t.stride(1),
+                out, out.stride(0), W2_E, S2_E,
+                H=H, I=I, BM=BM, BH=BH, BK=BK, NS=NS, LIMIT=LIMIT,
+                FP32_DOT=_FP32_DOT, num_warps=NW,
+            )
+    else:
+        down_kernel_fp8[(E_t, triton.cdiv(H, BH))](
+            inter_view, inter_view.stride(0), tok, wts, seg_local,
+            w2_t, w2_t.stride(1), s2_t, s2_t.stride(1),
+            out, out.stride(0), W2_E, S2_E,
+            H=H, I=I, BM=BM, BH=BH, BK=BK, NS=NS, LIMIT=LIMIT,
+            FP32_DOT=_FP32_DOT, num_warps=NW,
+        )
 
 
 def _gmlet_impl(engine, x, topk_ids, topk_weights,
                                     H: int, I: int, E: int, K: int, *, device,
                                     group_k: int = 128, nslots: int = 2, out=None,
                                     swiglu_limit: float = 0.0):
+    # alloc-audit: bounded _AEP：单个 CUDA event 槽（ev），恒定 1 项
+    # alloc-audit: bounded _BP：pinned 缓冲单例（buf/n）：仅在更小时重建，不累积
+    # alloc-audit: bounded _GAP：单个时间戳（t），恒定 1 项
+    # alloc-audit: bounded _GCS：常量键计时累计（t0/t/n/on），键集合固定
+    # alloc-audit: bounded _PROF_ERR：一次性布尔标记（done）
+    # alloc-audit: bounded _TL：常量键计数（n），键集合固定
+    # alloc-audit: bounded _WDP：常量键计时窗口（lim/on/th/n/t0），键集合固定，不随 shape 增长
     """【微 ping/pong】FP8 孪生:`gpu_prefill.gpu_moe_layer_from_engine_tiled`。
 
     调度逐字同构:`issue(t)` 在侧流上 wait(该槽上一个 free) → `_fp8_kmajor_tiled`
@@ -1703,6 +2024,40 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
     T, H, I, E = int(x.shape[0]), int(H), int(I), int(E)
     del group_k                      # FP8 的块固定 128x128
     tiles = stage_tiles(E)
+    # ⭐⭐ 2026-11-05 `XIAOTU_GPF_TLAYER=1`：**无歧义**分层计时（不依赖 event/累加窗口）。
+    #   动机：日志里 `[gpf-evt]` 与 `[gpf-ph]` 的口径互相矛盾（事件疑似丢采样），
+    #   无法回答「590 ms/层到底花在哪」。这里用纯 perf_counter 在 4 个点打点，
+    #   **每层打一行**，并显式打印 tiles 个数 ⇒ 一眼定案。
+    #   默认关闭；开启时只多 4 次 perf_counter + 1 行 print，不改任何计算 ✓
+    import time as _time
+    import torch as _t      # ⭐ 2026-11-05：本函数内原本没有 `_t`，而 2013-2016 与新增的
+                            #   `_ev_seg` 都用了 `_t.cuda.*` ⇒ 一旦开启 BOUNDS_PIPE/BOUNDS_EV 就 NameError
+                            #   （原代码从未在开关打开时跑过，所以一直没暴露）
+    _tl_on = os.environ.get("XIAOTU_GPF_TLAYER") == "1"
+    # ⭐⭐ 【2026-11-05 B1037】加**层序号**：`bounds` 呈 ~470 ms 的整数倍（§9.63），
+    #   必须能看出尖峰是否固定落在某些层（例如 12 个常驻层 15,9,11,16,31,3,39,25,7,23,24,13）。
+    #   只多一个计数器，默认零开销 ✓
+    if _tl_on:
+        _stack_wd_arm()
+    if _tl_on and not _GCS["on"]:
+        import gc as _gc
+        _gc.callbacks.append(_gc_start)
+        _gc.callbacks.append(_gc_stop)
+        _GCS["on"] = True
+    if _tl_on:
+        _TL["n"] = _TL.get("n", 0) + 1
+        _now0 = _time.perf_counter()
+        _tl_gap = (None if _GAP["t"] is None else (_now0 - _GAP["t"]) * 1e3)
+        try:
+            _ae_s = _t.cuda.Event(enable_timing=True)
+            _ae_s.record()
+        except Exception:      # noqa: BLE001
+            _ae_s = None
+        _tl = {"t0": _time.perf_counter(), "seq": _TL["n"]}
+        print("[gpf-tl] layer_start seq=%d tiles=%d nslots=%d"
+              % (_TL["n"], len(tiles), nslots), flush=True)
+    else:
+        _tl = None
     if not tiles:
         return None
     tile = staging_tile_experts(E)
@@ -1718,6 +2073,21 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
     ready = [None] * nslots
 
     tok_all, wts_all, seg_start, A = _build_segmentation(topk_ids, topk_weights, E, device)
+    # ⭐⭐【2026-11-05 B1033】`XIAOTU_GPF_BOUNDS_EV=1`：给 seg_start 记一个**窄事件**。
+    #   为什么：`bounds = seg_start.tolist()` 是全设备同步，实测稳态 29.5 ms、
+    #   尖峰 457 ms（§9.42）。它不是"主机慢"，而是**在等 GPU**——
+    #   入队到这里时，上一层的内核往往还在跑 ⇒ 同步把整个流水打断。
+    #   已有的 `BOUNDS_PIPE=1` 之所以无效（§9.13），是因为它先做了
+    #   `_side_d.wait_stream(current)` ⇒ 侧流要等主流**所有**已排队工作，
+    #   等价于"等主流干完再拷"。
+    #   正确做法：侧流只等**产出 seg_start 的那一小段**（本事件），
+    #   而不是整条主流。seg_start 由 `_build_segmentation` 的 cumsum 产出，
+    #   就在上面这一行 ⇒ 在此记事件即可精确覆盖它的依赖 ✓
+    #   默认关闭；关闭时 `_ev_seg` 为 None，下面回退原来的 `wait_stream` 语义 ✓
+    _ev_seg = None
+    if os.environ.get("XIAOTU_GPF_BOUNDS_EV") == "1":   # `_gmlet_impl` 内没有 `_os` 别名
+        _ev_seg = _t.cuda.Event()
+        _ev_seg.record(_t.cuda.current_stream(device))
     if out is None:
         out = torch.zeros((T, H), dtype=torch.float32, device=device)
     if T == 0 or int(K) == 0:
@@ -1761,6 +2131,9 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
                 if job is None:
                     return
                 i, e0, e1, s, fev = job
+                # ⛔ 本函数是**独立作用域**，`_gmlet_impl` 里的 `_time` 在这里不可见
+                #   （`check_local_aliases.py` 已抓到这一处，见 §9.74）
+                import time as _time
                 _sd = _prefetch_stream(device, s)
                 try:
                     if fev is not None:
@@ -1770,6 +2143,12 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
                     #   而"inference tensor 的 inplace 保护"是**线程局部**的 ⇒
                     #   本线程若不在 inference_mode 里，写环缓冲会抛
                     #   `Inplace update to inference tensor outside InferenceMode is not allowed`（已踩）
+                    # ⭐⭐⭐【2026-11-05 B1040】`kmajor` 在 CPT 模式下**只测到"投递"**（post 立即返回），
+                    #   所以 producer 线程里 fill 的真实耗时从来没被观测过。§9.68 已证停顿在主机侧，
+                    #   这里直接给 producer 的这次调用计时（wall + CPU），并把 CPU占比一起报出来：
+                    #   wall >> cpu ⇒ 在阻塞（等锁/等I/O）；wall ≈ cpu ⇒ 在烧CPU并**持着 GIL**。
+                    _pwt0 = _time.perf_counter()
+                    _pct0 = _time.process_time()
                     with torch.inference_mode():
                         with _stream_ctx(_sd):
                             km = _fp8_kmajor_tiled(engine, device, H, I, E, e0, e1,
@@ -1777,6 +2156,9 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
                                                    slot=s, stream=_stream_ptr(_sd))
                             ev = torch.cuda.Event()
                             ev.record(_sd)
+                    _PH["prod_w"] = _PH.get("prod_w", 0.0) + (_time.perf_counter() - _pwt0)
+                    _PH["prod_c"] = _PH.get("prod_c", 0.0) + (_time.process_time() - _pct0)
+                    _PH["prod_n"] = _PH.get("prod_n", 0) + 1
                     _cpt["done"][i] = (km, ev)
                 except BaseException as _exc:      # noqa: BLE001
                     _cpt["exc"] = _exc
@@ -1873,14 +2255,20 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
 
     # ⭐ 先把 seg_start 异步拷到侧流的锁页缓冲（在 tile-0 DMA **之前**入队，
     #    但它在**另一条流**上 ⇒ 后面等它时不会连带等主流的 DMA）
-    _pipe_bnd = os.environ.get("XIAOTU_GPF_BOUNDS_PIPE") == "1"
+    # `BOUNDS_EV=1` 自动隐含 pipe（它只替换 pipe 里的"等主流"那一步）；
+    # 两者都关 ⇒ `_pipe_bnd=False` ⇒ 完全走原来的同步 `tolist()`，行为逐字不变 ✓
+    _pipe_bnd = (os.environ.get("XIAOTU_GPF_BOUNDS_PIPE") == "1"
+                 or _ev_seg is not None)
     _ev_bnd = None
     _pin_bnd = None
     if _pipe_bnd:
         try:
             _pin_bnd = _bnd_pin_like(seg_start)
             _side_d = _d2h_stream(device)
-            _side_d.wait_stream(_t.cuda.current_stream(device))
+            if _ev_seg is not None:
+                _side_d.wait_event(_ev_seg)      # 只等 cumsum，不等整条主流 ✓
+            else:
+                _side_d.wait_stream(_t.cuda.current_stream(device))
             with _t.cuda.stream(_side_d):
                 _pin_bnd.copy_(seg_start, non_blocking=True)
                 _ev_bnd = _t.cuda.Event()
@@ -1898,6 +2286,21 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
     # ⚠️ `XIAOTU_GPF_BOUNDS_REUSE=1` 是**测量专用**：复用上一层的 bounds，跳过 tolist 同步。
     #    ⛔ 结果**数值错误**（路由逐层不同），只用来量"这 151 ms 值不值"的上限。
     #    估完必须关掉；生产路径永远是 `else` 分支。
+    # ⭐⭐【XIAOTU_GPF_ENTRY_SYNC=1 · 2026-11-13】层入口**设备级**同步，用于判别：
+    #   那 43.6 s 的 `bounds` 到底是「本层入口 → `.cpu()` 之间的工作」，
+    #   还是「上一层遗留」（即 `lgpu` 的设备级同步未真正清空）。
+    #   * 入口 ≈ 30 ms 而 `bounds` = 465 ms ⇒ 多出的时间在**本层内部**；
+    #   * 入口 = 465 ms                ⇒ 是**上一层遗留**。
+    #   默认关；打开会打断流水（诊断专用），但测量值本身不受影响。
+    if _tl is not None and os.environ.get("XIAOTU_GPF_ENTRY_SYNC") == "1":
+        try:
+            _te0 = _time.perf_counter()
+            _t.musa.synchronize()
+            _tl["ent_ms"] = (_time.perf_counter() - _te0) * 1e3
+        except Exception:      # noqa: BLE001
+            _tl["ent_ms"] = -1.0
+    if _tl is not None:
+        _tl["t_km"] = _time.perf_counter()
     if os.environ.get("XIAOTU_GPF_BOUNDS_REUSE") == "1" and _SC.get("bounds") is not None:
         _bounds = _SC["bounds"]
         _DBG["bounds_reused"] = _DBG.get("bounds_reused", 0) + 1
@@ -1907,9 +2310,73 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
         _bounds = _pin_bnd.tolist()          # 纯主机，零设备同步
         _SC["bounds"] = _bounds
     else:
-        _bounds = seg_start.tolist()
+        # ⭐⭐⭐【2026-11-05 B1038】**判别"等设备"还是"等主机"**。
+        #   动机(§9.65)：`bounds` 出现固定到 0.1% 的 3133 ms 档位，且成串出现。
+        #   若这段停顿是"设备上真有 3 s 排队工作"，则 tolist 前后两个 event 的间距 ≈ 3 s；
+        #   若间距 ≈ 0，说明设备当时没活，是**主机侧被别的东西卡住**（GIL/锁/别的线程）。
+        #   `tolist()` 是设备级同步，它本身分不清这两者 —— 必须用 event 间距来分。
+        _tb0 = _time.perf_counter()
+        _WDP["t0"] = _tb0 if _WDP["on"] else None
+        _evd_a = None
+        if _tl is not None:
+            try:
+                _evd_a = _t.cuda.Event(enable_timing=True)
+                _evd_a.record()
+            except Exception:      # noqa: BLE001
+                _evd_a = None
+        if os.environ.get("XIAOTU_GPF_BOUNDS_SPLIT") == "1":
+            # ⭐⭐⭐【2026-11-05 B1045】**决定性判别（语义不变版）**：
+            #   `seg_start.tolist()` 内部 = `.cpu()`（D2H + 设备同步） + 列表构建。
+            #   把两段分别计时，就能判定那几秒花在哪一段 —— 且完全不改变计算语义
+            #   （`.cpu()` 的结果照样喂给 `.tolist()`，`_bounds` 仍是 Python list）。
+            _tc0 = _time.perf_counter()
+            _bcpu = seg_start.cpu()
+            _tc1 = _time.perf_counter()
+            _bounds = _bcpu.tolist()
+            _tc2 = _time.perf_counter()
+            _tl and _tl.__setitem__("cpu_ms", (_tc1 - _tc0) * 1e3)
+            _tl and _tl.__setitem__("list_ms", (_tc2 - _tc1) * 1e3)
+        elif os.environ.get("XIAOTU_GPF_BOUNDS_PIN") == "1":
+            # 复用 pinned 缓冲，避免每次 `.cpu()` 都走 `cudaHostAlloc`
+            _n = int(seg_start.numel())
+            if _BP["buf"] is None or int(_BP["buf"].numel()) < _n:
+                _BP["buf"] = _t.empty(_n, dtype=_t.int32, pin_memory=True)
+            _bv = _BP["buf"][:_n]
+            _bv.copy_(seg_start)          # D2H，非阻塞语义由 copy_ 自身处理
+            _bounds = _bv.tolist()
+            _BP["n"] += 1
+        else:
+            _bounds = seg_start.tolist()
+        _WDP["t0"] = None
+        if _tl is not None and _evd_a is not None:
+            try:
+                _evd_b = _t.cuda.Event(enable_timing=True)
+                _evd_b.record()
+                _evd_b.synchronize()
+                _tl["dev_ms"] = _evd_a.elapsed_time(_evd_b)
+            except Exception:      # noqa: BLE001
+                _tl["dev_ms"] = -1.0
+        _tl and _tl.__setitem__("host_ms", (_time.perf_counter() - _tb0) * 1e3)
         _SC["bounds"] = _bounds      # 供 _bmm_chunk 零同步使用
 
+    if _tl is not None:
+        _tl["t_bnd"] = _time.perf_counter()
+        if _ae_s is not None and _AEP["ev"] is not None:
+            try:
+                _tl["attn_ms"] = _AEP["ev"].elapsed_time(_ae_s)
+            except Exception:      # noqa: BLE001
+                _tl["attn_ms"] = -1.0
+        _AEP["ev"] = None
+        # ⭐⭐⭐【2026-11-05 B1044】`loop` 只测到 **CPU 入队**（62 ms），
+        #   而每层 MoE 的真实 GPU 执行时间恰恰是下一层 `bounds` 的那个数（§9.83）。
+        #   这里给**每个 tile** 各记一对 GPU event，并在层末统一 synchronize 后算出
+        #   每个 tile 的真实 GPU 时间 —— 直接指出"是哪个 tile 慢"。
+        _tile_evs = []
+        # ⭐⭐⭐【2026-11-05 B1047】逐 tile 事件不可信（tile 0 有值、tile 1-10 全 0），
+        #   说明 tile 的 kernel 不在 `cur` 上。改用**最稳的口径**：
+        #   从循环开始到 `torch.musa.synchronize()` 的墙钟 —— 与流数量/流身份无关，
+        #   tile 循环的真实 GPU 时间一定被它包住。
+        _tl["lg0"] = _time.perf_counter()
     for i, (e0, e1) in enumerate(tiles):
         s = i % nslots
         if _cpt_on and not _cpt_wait(i):      # 等 producer 线程把该 tile 的 DMA 排好
@@ -1919,6 +2386,9 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
             print(f"[gpf-tile] slot {s} DMA not issued -> give up (layer)", flush=True)
             _cpt_close()
             return None
+        if _tl is not None:
+            _te0 = _t.cuda.Event(enable_timing=True)
+            _te0.record()
         import time as _wt
         _tw = _wt.perf_counter()
         cur.wait_event(ready[s])
@@ -1932,6 +2402,12 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
             b = ring[s]
             if _use_bmm():
                 import time as _dt
+                # ⭐ 2026-11-05：decode（fp8→bf16）此前只有 perf_counter（CPU 入队），
+                #   没有 GPU event ⇒ "604ms 层墙钟 vs 事件仅 128ms" 里那 ~470ms 无法归因。
+                #   补一对事件（`_evt_new()` 在 EVT 关闭时返回 None ⇒ 零开销、行为不变）✓
+                _dc_a = _evt_new()
+                if _dc_a is not None:
+                    _dc_a.record()
                 _d0 = _dt.perf_counter()
                 ne = int(e1 - e0)
                 w13_bf, w2_bf = _bmm_bufs(ne, H, I, device)
@@ -1952,6 +2428,10 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
                     _decode_ring_fp8_to_bf16(b[2][:ne], b[3][:ne].view(torch.float32),
                                              w2_bf, ne, I, H)
                 _ph_add("decode", _dt.perf_counter() - _d0)
+                _dc_b = _evt_new()
+                if _dc_b is not None:
+                    _dc_b.record()
+                    _evt_add("c_decode", _dc_a, _dc_b)
                 _moe_tile_launch_bmm.limit = float(swiglu_limit)
                 _moe_tile_launch_bmm(
                     x, tok_all, wts_all, seg_start, e0, e1, w13_bf, w2_bf, H, I,
@@ -1967,6 +2447,10 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
                     BM=BM, BN=BN, BK=BK, BH=BH, NS=NS, NW=NW,
                     LIMIT=float(swiglu_limit),
                 )
+        if _tl is not None:
+            _te1 = _t.cuda.Event(enable_timing=True)
+            _te1.record()
+            _tile_evs.append((int(e1 - e0), _te0, _te1))
         fe = torch.cuda.Event()
         fe.record(cur)
         free[s] = fe
@@ -1975,6 +2459,93 @@ def _gmlet_impl(engine, x, topk_ids, topk_weights,
             if not _issue(i + 1):
                 _cpt_close()
                 return None
+    if _tl is not None:
+        _e = _time.perf_counter()
+        # ⭐ dev/host 判别必须**无条件**打印（之前误放在 HK_COUNT 门里，导致一轮 13 分钟白跑）
+        _hk = "  dev=%.0fms host=%.0fms" % (_tl.get("dev_ms", -1.0),
+                                            _tl.get("host_ms", -1.0))
+        _gn, _gt = _GCS["n"] - _GCS.get("pn", 0), _GCS["t"] - _GCS.get("pt", 0.0)
+        _GCS["pn"], _GCS["pt"] = _GCS["n"], _GCS["t"]
+        _hk += "  gc=%d/%.0fms" % (_gn, _gt * 1e3)
+        # producer 线程累计（本层窗口）：wall / cpu / 次数
+        _pw = _PH.pop("prod_w", 0.0) * 1e3
+        _pc = _PH.pop("prod_c", 0.0) * 1e3
+        _pn = _PH.pop("prod_n", 0)
+        _hk += "  prod=%d/%.0fms/%.0fms" % (_pn, _pw, _pc)
+        _hk += "  gap=%s" % ("-" if _tl_gap is None else "%.0fms" % _tl_gap)
+        if "attn_ms" in _tl:
+            _hk += "  attn=%.0fms" % _tl["attn_ms"]
+        if "cpu_ms" in _tl:
+            _hk += "  cpu=%.0fms list=%.0fms" % (_tl["cpu_ms"], _tl["list_ms"])
+        # ⭐⭐【2026-11-05 B1047】tile 循环的**真实 GPU 时间**：设备级同步后取墙钟差。
+        #   与流无关，必然把 11 个 tile 在任意流上的执行全部包住。
+        if "lg0" in _tl:
+            try:
+                _t.musa.synchronize()
+                _hk += "  lgpu=%.0fms" % ((_time.perf_counter() - _tl["lg0"]) * 1e3)
+            except Exception:      # noqa: BLE001
+                _hk += "  lgpu=err"
+        # ⭐⭐⭐【2026-11-13 B1101】分配器压力（见 `_MEMST` 处注释）。
+        #   `retry=D/T`：D = 本层窗口内新增的重试次数，T = 累计；`alloc/rsv` = 已分配/已预留。
+        #   `memory_stats()` 的键是否被 torch_musa 透传不确定 ⇒ 它单独 try，
+        #   失败时 `retry=na`，其余字段仍照常输出（不浪费整轮）。
+        try:
+            _at = _t.musa.memory_allocated() / 2.0 ** 30
+            _rs = _t.musa.memory_reserved() / 2.0 ** 30
+            _ar = _ao = -1
+            try:
+                _ms = _t.musa.memory_stats()
+                _ar = int(_ms.get("num_alloc_retries", -1))
+                _ao = int(_ms.get("num_ooms", -1))
+            except Exception:      # noqa: BLE001
+                pass
+            if _ar >= 0:
+                _prev = int(_MEMST.get("ret", 0))
+                # alloc-audit: bounded _MEMST（固定键的计数器，仅 "ret"）
+                _MEMST["ret"] = _ar
+                _rq = "%d/%d" % (_ar - _prev, _ar)
+            else:
+                _rq = "na"
+            _hk += "  retry=%s oom=%d alloc=%.1fG rsv=%.1fG" % (_rq, _ao, _at, _rs)
+        except Exception:      # noqa: BLE001
+            _hk += "  retry=err"
+        if os.environ.get("XIAOTU_GPF_HK_COUNT") == "1":
+            _n13 = _PH.pop("hk_n13", 0)
+            _b13 = _PH.pop("hk_b13", 0)
+            _n2 = _PH.pop("hk_n2", 0)
+            _b2 = _PH.pop("hk_b2", 0)
+            _hk += ("  hk13=%d/%.1fMB hk2=%d/%.1fMB"
+                   % (_n13, _b13 / 2.0 ** 20, _n2, _b2 / 2.0 ** 20))
+        # ⭐【XIAOTU_GPF_ENTRY_SYNC=1】层入口设备级同步的耗时（见上方 `ent_ms` 注释）
+        if "ent_ms" in _tl:
+            _hk += "  ent=%.0fms" % _tl["ent_ms"]
+        print("[gpf-tl] seq=%d tiles=%d kmajor=%.1fms bounds=%.1fms loop=%.1fms total=%.1fms%s"
+              % (_tl["seq"], len(tiles),
+                 (_tl["t_km"] - _tl["t0"]) * 1e3,
+                 (_tl["t_bnd"] - _tl["t_km"]) * 1e3,
+                 (_e - _tl["t_bnd"]) * 1e3,
+                 (_e - _tl["t0"]) * 1e3, _hk), flush=True)
+    # ⭐⭐⭐【2026-11-06 B1048】torch profiler 钩子。
+    #   历史钩子在 `mixed_experts.py:2753`，但它挂在 `gpu_moe_layer`（非 tiled）分支上，
+    #   而本引擎走的是 `gpu_moe_layer_from_engine_tiled` ⇒ **落到我们这条路径时静默失效**
+    #   （与 HANDOFF_GPU_LONGPREFILL.md §20.2 记录的是同一类问题）。
+    #   这里在**自己的文件**里补钩子，不碰 `mixed_experts.py`（那里有别人未提交的改动）。
+    #   `_maybe_profile` 自带 env 门控与 `_capture_guard()`，默认零开销。
+    try:
+        from vllm_xiaotu_moe.hybrid_model import _maybe_profile as _mp
+        _mp()
+    except Exception as _mpe:
+        if not _PROF_ERR.get("done"):
+            _PROF_ERR["done"] = True
+            print("[gpf-prof] ⚠️ 挂 profiler 失败: %r" % (_mpe,), flush=True)
+    if _tl_on:
+        _GAP["t"] = _time.perf_counter()
+        try:
+            _ae_e = _t.cuda.Event(enable_timing=True)
+            _ae_e.record()
+            _AEP["ev"] = _ae_e
+        except Exception:      # noqa: BLE001
+            _AEP["ev"] = None
     _cpt_close()
     return out
 
@@ -2004,10 +2575,28 @@ def gpu_moe_layer_from_engine_tiled(*a, **kw):
     on = _os.environ.get("XIAOTU_GPF_PHASE_LOG", "1") == "1"
     # 【`XIAOTU_GPF_PROF=1`】对**第 3 层**做一次 cProfile，直接点名主机时间花在哪
     # （不再靠猜：本轮已试过 tile/chunk/环深/线程/锁页，只有"去同步"有效 ⇒ 需要真凭据）
-    if _os.environ.get("XIAOTU_GPF_PROF", "0") == "1" and not _DBG.get("prof_done"):
+    # ⭐ 2026-11-05：把"profile 哪一层"改为**可配置**（纯观测，不改计算）。
+    #   来由（台账 §9.11-F）：原硬编码 `>=3` 落在第 3 个 streaming 层，实测该层只有 198ms，
+    #   而同轮 `[gpf-layer]` 出现 1928/2041/2456ms 的**大层** ⇒ 旧入口**永远看不到最慢的层**，
+    #   于是"66% 等锁"只对小层成立，无法解释大层的 83% gap。
+    #   `XIAOTU_GPF_PROF_AT`：逗号分隔的层序号（1-based）；默认 "3" ⇒ 与改动前**逐字等价** ✓
+    #   每层只 profile 一次；不改任何张量/调度/拷贝路径 ✓
+    if _os.environ.get("XIAOTU_GPF_PROF", "0") == "1":
         _DBG["prof_n"] = _DBG.get("prof_n", 0) + 1
-        if _DBG["prof_n"] >= 3:
-            _DBG["prof_done"] = True
+        _at_raw = _os.environ.get("XIAOTU_GPF_PROF_AT", "3") or "3"
+        _at = set()
+        for _p in _at_raw.split(","):
+            _p = _p.strip()
+            if _p.isdigit() and int(_p) > 0:
+                _at.add(int(_p))
+        if not _at:
+            _at = {3}
+        _done = _DBG.get("prof_done_at")
+        if _done is None:
+            _done = set()
+            _DBG["prof_done_at"] = _done
+        if _DBG["prof_n"] in _at and _DBG["prof_n"] not in _done:
+            _done.add(_DBG["prof_n"])
             import cProfile as _cp
             import io as _io
             import pstats as _ps
@@ -2023,8 +2612,8 @@ def gpu_moe_layer_from_engine_tiled(*a, **kw):
                 _keep = [ln for ln in _txt.splitlines()
                          if ln.strip() and ("cumtime" in ln or "tottime" in ln
                                             or _ln_is_stat(ln))]
-                print("[gpf-prof] 层内主机热点（tottime 前 14）：\n" + "\n".join(_keep[:24]),
-                      flush=True)
+                print("[gpf-prof] 层#%d 层内主机热点（tottime 前 14）：\n" % _DBG["prof_n"]
+                      + "\n".join(_keep[:24]), flush=True)
     n0 = _PH.get("n", 0)
     _evt_arm()                       # 决定本层是否采样（1/EVT_EVERY）
     _el0 = _evt_new()
@@ -2058,3 +2647,141 @@ def gpu_moe_layer_from_engine_tiled(*a, **kw):
                     _evt_report(_PH["lw_ms"] / 8.0)
                 _PH["lw_ms"] = 0.0
                 _PH["lw_bands"] = 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 【2026-11-13 · 方案 B】常驻层走 **bf16 张量核** 而非 fp8 手工解量化内核
+#
+# 来由（台账 §423，全部实测）：
+#   * `gpu_moe_layer_fp8`（常驻层 prefill 的真实入口）离线单独跑 = **328.8 ms/层 / 6.1 TFLOPS**；
+#     同一形状 bf16 单个大 GEMM = **369.52 TFLOPS**、`torch._grouped_mm` bf16 = **99–112 TFLOPS**。
+#   * 根因：`gate_up_kernel_fp8` 里 `_e4m3_uint8_to_f32(b_u8) * sc` 是**手工位运算解量化**，
+#     走 SIMT 标量数学，**没用张量核** ⇒ 6.1 TFLOPS 是 SIMT 的合理值。
+#   * ⭐ 这与"GPU 算力远高于 H2D"的前提一致：算力在，是内核没用上。
+#
+# 做法：把常驻层的 fp8 权重按 128×128 块尺度**反量化成 bf16**（复用一块缓冲），
+#       再用 `torch._grouped_mm`（bf16 张量核）算 gate_up / down。
+#       * 反量化 2.5 GB → 5 GB ≈ 8–15 ms（7.5 GB 流量 @ ~1 TB/s，估算）；
+#       * `_grouped_mm` 2.02 TFLOP @ 100 TFLOPS ≈ 20 ms；
+#       * ⇒ ~30 ms/层，对比现状 1723 ms/层。
+#
+# ⚠️ 默认关闭（`XIAOTU_RESIDENT_BF16_MM=1` 才启用）⇒ 不影响既有行为。
+# ⚠️ 显存：需要一块 (E, 2I, H) bf16 缓冲 = **3.3 GB**（12 层共用同一块，逐层复用）。
+# ═══════════════════════════════════════════════════════════════════════════
+
+_BF16_DQ_BUF = {}
+
+
+def _dq_block_fp8_to_bf16(w, s, out=None):
+    """把 K-major 的 fp8 权重按 128×128 块尺度反量化成 bf16。
+
+    ⭐ 形状约定（与内核索引方式一致，见 `gate_up_kernel_fp8` 里
+       ``w13t_ptr + (kk)*w13t_row_stride + n``）：
+       ``w``: ``(E, K, N)`` **K-major**（归约维 K 在外层，N 连续）
+       ``s``: ``(E, N/128, K/128)`` fp32 块尺度
+       ⇒ ``out[e, k, n] = w[e, k, n] * s[e, n//128, k//128]``
+
+    ⛔ 首版按 ``(E, N, K)`` 写，实测会因形状不符直接抛 ValueError
+       （qfn: w13 = (512, 2560, 1280)、w2 = (512, 640, 2560)）。
+    ⛔ 必须**分块**做：整层 fp32 中间量是 6.7 GB，会让显存爆掉。
+    """
+    import torch as _t
+
+    if w.dtype not in (_t.float8_e4m3fn, _t.uint8):
+        w = w.view(_t.uint8)
+    if s.dtype != _t.float32:
+        s = s.view(_t.float32)
+    E, K, N = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
+    NB, KB = N // 128, K // 128
+    # ⭐ 尺度的两种布局都要支持（实测两者的差异）：
+    #   * 文档 `:373` 写的是 `[E, N/128, K/128]`（如 (512,10,20)，探针按此构造）；
+    #   * **常驻池 `_pool.planes` 实际给的是 `[E, K/128, N/128]`**（如 (512,20,10)），
+    #     与 K-major 权重同序。
+    #   ⇒ 用形状判定；首版只认文档那种，实测在建引擎时抛
+    #     `ValueError: 尺度形状 (512, 20, 10) 与 K-major 权重 (512, 2560, 1280) 不匹配`。
+    _sh = (int(s.shape[0]), int(s.shape[1]), int(s.shape[2]))
+    if _sh == (E, NB, KB):
+        _sc_nk = True          # (E, N-blocks, K-blocks) ⇒ 展开后需转置
+    elif _sh == (E, KB, NB):
+        _sc_nk = False         # (E, K-blocks, N-blocks) ⇒ 展开后已对齐
+    else:
+        raise ValueError(
+            "尺度形状 %s 与 K-major 权重 %s 不匹配（E=%d, N/128=%d, K/128=%d；两种布局都不符）"
+            % (tuple(s.shape), (E, K, N), E, NB, KB))
+    if out is None or tuple(out.shape) != (E, K, N) or out.dtype != _t.bfloat16:
+        out = _t.empty((E, K, N), dtype=_t.bfloat16, device=w.device)
+    CH = max(1, int(_os_pf.environ.get("XIAOTU_RESIDENT_BF16_DQ_CHUNK", "8")))
+    for e0 in range(0, E, CH):
+        e1 = min(e0 + CH, E)
+        wc = w[e0:e1].to(_t.float32)                                    # (ch,K,N)
+        # 尺度按块展开到 (K, N) 或 (N, K)，再与 wc 对齐
+        if _sc_nk:
+            sc = s[e0:e1].repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+            sc = sc.transpose(1, 2)                     # (ch,N,K) → (ch,K,N)
+        else:
+            sc = s[e0:e1].repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+        out[e0:e1] = (wc * sc).to(_t.bfloat16)
+    return out
+
+
+def gpu_moe_layer_bf16(x, topk_ids, topk_weights, w13, s13, w2, s2,
+                       H: int, I: int, K: int, *, device, swiglu_limit: float = 0.0):
+    """常驻层 prefill：fp8 权重 → bf16 → `torch._grouped_mm`（张量核）。
+
+    返回值与 `gpu_moe_layer_fp8` 一致：**fp32** 的 ``(T, H)``（调用方再 cast 一次）。
+
+    ⚠️ 精度：GEMM 的 ``out_dtype`` 由 ``XIAOTU_RESIDENT_BF16_MM_OUT`` 控制
+       （``bf16`` 默认 / ``fp32`` 更准但慢约 2×）。
+    """
+    import torch as _t
+
+    from vllm_xiaotu_moe.gpu_prefill import _build_segmentation
+
+    T = int(x.shape[0])
+    E = int(w13.shape[0])
+    out = _t.zeros((T, H), dtype=_t.float32, device=device)
+    if T == 0 or K == 0:
+        return out
+
+    tok, wts, seg, A = _build_segmentation(topk_ids, topk_weights, E, device)
+    # ⛔ `torch._grouped_mm` 的 `offs` 是**每组的结束行号**（长度 = 组数 = E），
+    #   而 `seg` 是 `seg_start`（长度 E+1，首元素 0）⇒ 必须去掉首元素。
+    #   首版直接传 `seg`，实测报 `matrix batch sizes have to match`。
+    # ⛔⛔【2026-11-13 修复·零计数专家】`_grouped_mm` **不接受重复的 offs 值**
+    #   （见同步路径 `_grouped_chunk` 的同款注释："零计数专家不能留重复值"）。
+    #   若某个专家在本 chunk 里 0 行，`seg[1:]` 会出现连续相同的值 ⇒ 结果错。
+    #   小规模探针（E=4、每个专家都有行）永远测不到这一点 ⇒ 必须在真实规模上覆盖。
+    #   ⇒ 过滤掉零计数专家，并让 offs 与权重**同步**对齐（权重在反量化前过滤，成本最低）。
+    _cnt = (seg[1:] - seg[:-1]).to(_t.int64)
+    if bool((_cnt == 0).any()):
+        _keep = (_cnt > 0).nonzero(as_tuple=True)[0]
+        offs = _cnt.index_select(0, _keep).cumsum(0).to(_t.int32)
+        w13 = w13.index_select(0, _keep)
+        s13 = s13.index_select(0, _keep)
+        w2 = w2.index_select(0, _keep)
+        s2 = s2.index_select(0, _keep)
+    else:
+        offs = seg[1:].to(_t.int32)
+
+    _od = _os_pf.environ.get("XIAOTU_RESIDENT_BF16_MM_OUT", "bf16")
+
+    def _mm(a, b):
+        # b 已是 K-major (E, K, N) ⇒ `_grouped_mm` 直接用，无需 transpose
+        return _t._grouped_mm(a, b, offs=offs,
+                              **({} if _od == "bf16" else {"out_dtype": _t.float32}))
+
+    key13 = ("w13", E, int(w13.shape[1]), int(w13.shape[2]))
+    key2 = ("w2", E, int(w2.shape[1]), int(w2.shape[2]))
+    w13b = _dq_block_fp8_to_bf16(w13, s13, _BF16_DQ_BUF.get(key13))
+    # ⛔ `_grouped_mm` 的 `a` 必须是**已按专家排序的行**（每行 = 一个 (token, 专家) 对），
+    #   不是原始 (T, H)。首版直接传 `x`，实测报 `matrix batch sizes have to match`。
+    xs = x.index_select(0, tok)                          # (A, H) bf16
+    gu = _mm(xs, w13b)                                    # (A, 2I)
+    a, g = gu[:, :I], gu[:, I:]
+    h = _t.nn.functional.silu(a) * g
+    if swiglu_limit > 0.0:
+        h = _t.clamp(h, max=float(swiglu_limit))
+    w2b = _dq_block_fp8_to_bf16(w2, s2, _BF16_DQ_BUF.get(key2))
+    y = _mm(h.to(_t.bfloat16), w2b)                       # (A, H)
+    out.index_add_(0, tok, y.to(_t.float32) * wts.to(_t.float32).unsqueeze(-1))
+    return out

@@ -2718,3 +2718,36 @@ md5 df3909e87ee5643059d460d156d25261
 - 日志无 15360 / dflash / ERROR
 
 注意：直接 `serve_ds41.sh start` 会再次加载 `/tmp/xiaotu_env` 的 remote=1；重启生产必须显式 `XIAOTU_DSPARK_REMOTE=0`，或在启动脚本中固化。
+
+## 2026-11-27 勘误：B840「draft 常驻 GPU 更慢」的适用边界（勿当定论引用）
+
+**问题**：此前多处（含 `hybrid_model.py` 注释）把 B840 三臂结论当作「draft 放 GPU 无收益」的定论。
+
+**B840 原始事实**（`docs/EXPERIMENTS.md`，口径：**GLM-5.3-Flash + k=4 + MBT=8192 + outlen=256 + 真 agent 载荷**）：
+
+| 臂 | tok/s | TPOT |
+|---|---|---|
+| 无投机 | 18.3 | 54.6 ms |
+| draft 落 CPU | **30.1** | **33.2 ms** |
+| draft GPU 常驻 | **15.0** | 66.9 ms |
+
+**适用边界（三条，缺一不可）**：
+
+1. 该臂「更慢」的机制是**接受率缺陷**（22.3% / AL 1.89 ⇒ k=4 每轮只多 0.89 token ⇒ 投机净负），
+   **不是「GPU 比 CPU 慢」**；
+2. 更早 `NOTES §245` 测得**相反方向**（CPU 7.11 vs GPU 10.76）⇒ 同旋钮两天相反结论，
+   该数**不是稳定属性**；
+3. 它是 **GLM/k=4**，**不是 ds41f/k=5**；ds41f 上只证明过「**接受率相同**」，
+   **端到端 tok/s 未做同口径 A/B**（`XIAOTU_MOE_RESIDENT_DRAFT=1` 路径的端到端待重测）。
+
+**当前默认因此是**「落 CPU」（`XIAOTU_MOE_RESIDENT_DRAFT` 缺省 0），理由是**成本确定、收益未证**，
+而不是「已证明放 GPU 无收益」：
+
+| 项 | 数值 |
+|---|---|
+| draft 规模 | 3 个 MTP block（layers 40/41/42），≈9 GiB（约占整模型 1.9%）|
+| 换算 KV 机会成本 | 512K 上下文 1.32 GiB/路 ⇒ 约 6.8 路 |
+| 端到端收益 | **未验证**（仅接受率相同）|
+
+**结论**：引用 B840 时必须同时写明「GLM/k=4 + 驻留路径缺陷」；对 ds41f 只能写「未验证」。
+要判定，须做同口径 A/B（同载荷、只切 `XIAOTU_MOE_RESIDENT_DRAFT`，报步时 / AL / tok/s）。

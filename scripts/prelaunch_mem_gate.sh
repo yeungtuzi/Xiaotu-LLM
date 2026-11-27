@@ -77,6 +77,7 @@ _pg_rc=$?
 set -e
 [ "$_pg_rc" -le 1 ] || die 2 "pgrep 枚举失败(rc=${_pg_rc})⇒ 无法确认是否有实例,拒绝放行"
 _n_all=0
+_n_z=0
 _bad=""
 if [ -n "$_pg" ]; then
   while IFS= read -r line; do
@@ -84,6 +85,19 @@ if [ -n "$_pg" ]; then
     pid="${line%% *}"
     case "${pid:-}" in ''|*[!0-9]*) continue ;; esac
     case "$_self_chain" in *" $pid "*) continue ;; esac
+    # 【2026-11-18】真僵尸(State=Z 且只剩 1 个线程)不算"在跑":它已退出、不占
+    #   用户态内存/GPU,只是父进程没 reap。pgrep 总 138 条；排除 2 条 self_chain 后，
+    #   136 条是真僵尸（父=某容器 `sleep infinity`）⇒ 门以"vllm 进程"为由 fail-closed。
+    # ⚠️ State=Z 不等于进程已死:组长 pthread_exit 后其他线程仍活时,stat/status
+    #   也是 Z(ps 显示 `Zl`,Threads>=2),进程仍占 GPU/内存 ⇒ 只有 Z 且 Threads==1
+    #   才跳过;读不到/线程数不明 ⇒ 不跳过(fail-closed)。
+    # ⚠️ 用 /proc/<pid>/status 而不是 stat:stat 的 comm 在括号里,含空格时 $3 不是
+    #   状态位(审计实测 `(a Z b)` 会误判成 Z)。
+    _pst="$(awk '/^State:/{s=$2} /^Threads:/{t=$2} END{if (s=="Z" && t+0==1) print "Z"}' "/proc/$pid/status" 2>/dev/null || true)"
+    if [ "$_pst" = "Z" ]; then
+      _n_z=$(( ${_n_z:-0} + 1 ))
+      continue
+    fi
     _n_all=$(( _n_all + 1 ))
     if [ -n "$ALLOW_PIDS" ]; then
       case ",$ALLOW_PIDS," in *",$pid,"*) continue ;; esac
@@ -96,7 +110,7 @@ if [ -n "$_bad" ]; then
   printf '%s' "$_bad" | sed 's/^/  /' >&2
   die 4 "检测到未放行的 vllm 相关进程(${_n_all} 个总数)⇒ 拒绝启动第二个实例"
 fi
-say "vllm 相关进程: ${_n_all}(allow_pids='${ALLOW_PIDS}')"
+say "vllm 相关进程: ${_n_all}(allow_pids='${ALLOW_PIDS}', 跳过真僵尸=${_n_z:-0})"
 
 # ---- ③ 目标 GPU 显存(必须真的检查到 ≥1 张)----
 command -v nvidia-smi >/dev/null 2>&1 || die 2 "找不到 nvidia-smi ⇒ 无法确认显存,拒绝放行"

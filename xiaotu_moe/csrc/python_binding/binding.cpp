@@ -20,6 +20,8 @@
 #include "../moe/xiaotu_int8_mode.h"
 
 #include <csignal>
+#include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <execinfo.h>
@@ -30,7 +32,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifndef XIAOTU_MOE_NO_CUDA
+#if defined(XIAOTU_MOE_MUSA)
+#include <musa_runtime.h>
+#elif !defined(XIAOTU_MOE_NO_CUDA)
 #include <cuda_runtime.h>
 #include <cuda.h>   // 驱动 API:cuStreamWriteValue32 / cuStreamWaitValue32(item 1/3)
 // moe4_smallm 内核入口（定义在 moe4_smallm.cu，extern "C"）——
@@ -54,7 +58,6 @@ cudaError_t moe4_smallm_dn2(const void*, const void*, const void*, void*, const 
 #include <atomic>
 #include <thread>
 #include <chrono>
-#include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -1381,7 +1384,88 @@ static void bind_moe_class(py::module& m, const char* name) {
         // which: 0 = w13 shard(node), 1 = w2 shard(node), 2 = w13 scales, 3 = w2 scales
         // 【§610】一次性把自有 host 分片锁页(幂等;返回成功个数)。
         .def("pin_hostbufs", [](MOE& self) -> size_t { return self.pin_hostbufs(); })
-#ifndef XIAOTU_MOE_NO_CUDA
+        .def("hostbuf_ptr", [](MOE& self, int which, int node) -> uintptr_t {
+            return reinterpret_cast<uintptr_t>(self.host_wbuf(which, node));
+        }, py::arg("which"), py::arg("node"))
+#if defined(XIAOTU_MOE_MUSA)
+        .def("copy_hostbuf_to_device",
+             [](MOE& self, int which, int node, uintptr_t dst, uintptr_t stream) -> size_t {
+            const void* src = self.host_wbuf(which, node);
+            if (!src) return 0;
+            size_t n = 0;
+            switch (which) {
+                case 0: n = self.shard_w13_node_bytes(); break;
+                case 1: n = self.shard_w2_node_bytes(); break;
+                case 2: n = self.scale_w13_bytes(); break;
+                case 3: n = self.scale_w2_bytes(); break;
+                default: return 0;
+            }
+            if (!n) return 0;
+            musaError_t rc = musaMemcpyAsync(
+                reinterpret_cast<void*>(dst), src, n,
+                musaMemcpyHostToDevice, reinterpret_cast<musaStream_t>(stream));
+            if (rc != musaSuccess) {
+                fprintf(stderr, "[shard-dma] musaMemcpyAsync failed: %s (which=%d node=%d n=%zu)\n",
+                        musaGetErrorString(rc), which, node, n);
+                return 0;
+            }
+            return n;
+        }, py::arg("which"), py::arg("node"), py::arg("dst"), py::arg("stream"))
+        .def("copy_hostbuf_to_device_2d",
+             [](MOE& self, int which, int node, size_t src_off, uintptr_t dst,
+                size_t dpitch, size_t spitch, size_t width, size_t height,
+                uintptr_t stream) -> size_t {
+            const void* src = self.host_wbuf(which, node);
+            if (!src || !height || !width) return 0;
+            const char* s = static_cast<const char*>(src) + src_off;
+            // A height-1 (or fully contiguous) 2D copy is exactly a linear
+            // copy.  The MUSA 2D path is much slower for h=1 on this stack;
+            // use the linear copy engine so the tile ring gets full PCIe BW.
+            const bool _dbg = (std::getenv("XIAOTU_GPF_DMA_CPP_LOG") != nullptr);
+            auto _t0 = std::chrono::steady_clock::now();
+            int _q0 = 0;
+            if (_dbg) {
+                _q0 = (int)musaStreamQuery(reinterpret_cast<musaStream_t>(stream));
+            }
+            musaError_t rc;
+            if (spitch == width && dpitch == width) {
+                rc = musaMemcpyAsync(reinterpret_cast<void*>(dst), s,
+                                     width * height, musaMemcpyHostToDevice,
+                                     reinterpret_cast<musaStream_t>(stream));
+            } else {
+                rc = musaMemcpy2DAsync(
+                    reinterpret_cast<void*>(dst), dpitch, s, spitch, width, height,
+                    musaMemcpyHostToDevice, reinterpret_cast<musaStream_t>(stream));
+            }
+            if (_dbg) {
+                int _q1 = (int)musaStreamQuery(reinterpret_cast<musaStream_t>(stream));
+                auto _us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - _t0).count();
+                static int _n = 0;
+                static int _nl = 0;
+                ++_n;
+                const bool _large = (width * height > 4 * 1024 * 1024);
+                if ((_large && _nl < 40) || _us > 2000) {
+                    if (_large) ++_nl;
+                    fprintf(stderr, "[gpf-dma-cpp] #%d which=%d node=%d size=%zu h=%zu "
+                                    "stream=%llu q0=%d q1=%d host_us=%lld\n",
+                            _n, which, node, width * height, height,
+                            (unsigned long long)stream, (int)_q0, (int)_q1,
+                            (long long)_us);
+                }
+            }
+            if (rc != musaSuccess) {
+                fprintf(stderr, "[shard-dma2d] musaMemcpy2DAsync failed: %s "
+                                "(which=%d node=%d dp=%zu sp=%zu w=%zu h=%zu)\n",
+                        musaGetErrorString(rc), which, node, dpitch, spitch, width, height);
+                return 0;
+            }
+            return width * height;
+        }, py::arg("which"), py::arg("node"), py::arg("src_off"), py::arg("dst"),
+           py::arg("dpitch"), py::arg("spitch"), py::arg("width"), py::arg("height"),
+           py::arg("stream"))
+#endif
+#if !defined(XIAOTU_MOE_NO_CUDA) && !defined(XIAOTU_MOE_MUSA)
         .def("copy_hostbuf_to_device",
              [](MOE& self, int which, int node, uintptr_t dst, uintptr_t stream) -> size_t {
             const void* src = self.host_wbuf(which, node);

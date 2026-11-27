@@ -169,6 +169,19 @@ from . import mixed_experts  # noqa: F401
 from . import mainline_shims  # noqa: F401
 from . import ple_offload  # noqa: F401
 
+# ⭐【2026-11-13 B1102】逐子模块 GPU 时间归因（**纯诊断，默认关闭**）。
+#   为什么挂在这里而不是 `compat_patches.apply_all()`：后者被 `_enabled()`
+#   （依赖 XIAOTU_NVFP4 等）提前 return，在 FP8 / qwen4_exp 这条线上**可能根本不执行** ✗；
+#   而插件包 `__init__` 是 `VLLM_PLUGINS` 加载的必经路径，且**早于模型构造** ✓。
+#   `XIAOTU_QLAYER != 1` 时 `install()` 立刻返回，行为逐字不变 ✓
+try:
+    from .diag_layer_timing import install as _xtu_install_qlayer
+
+    _xtu_install_qlayer()
+except Exception as _xtu_e:  # noqa: BLE001  诊断补丁失败绝不影响主线
+    print(f"[vllm-xtu-moe] diag_layer_timing skipped: "
+          f"{type(_xtu_e).__name__}: {_xtu_e}", flush=True)
+
 # 混合模式(VLLM_EXPERTS_LOAD_DEVICE=cpu)下,把主线的 CPU experts 后端注册为
 # xiaotu 引擎(无 AMX 依赖)。非混合模式时是 no-op。
 mixed_experts.register_mixed_cpu_backend()

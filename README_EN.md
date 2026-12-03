@@ -1,3 +1,6 @@
+> **📢 Architecture Notice**: The project architecture has moved to **SGLang**, reusing this project's CPU compute engine (`xiaotu-moe`).
+> The new project supports both **CUDA and MUSA** lines, and lives at **[yeungtuzi/xiaotu-sglang](https://github.com/yeungtuzi/xiaotu-sglang)**.
+
 # Xiaotu-LLM
 
 [![Version](https://img.shields.io/github/v/tag/yeungtuzi/Xiaotu-LLM?label=version&color=blue)](https://github.com/yeungtuzi/Xiaotu-LLM/releases)

@@ -1,3 +1,6 @@
+> **📢 架构迁移通告**：项目架构已经转向 **SGLang**，复用本项目的 CPU 计算引擎（`xiaotu-moe`）。
+> 新项目支持 **CUDA / MUSA 双线**，仓库为 **[yeungtuzi/xiaotu-sglang](https://github.com/yeungtuzi/xiaotu-sglang)**。
+
 # Xiaotu-LLM
 
 [![Version](https://img.shields.io/github/v/tag/yeungtuzi/Xiaotu-LLM?label=version&color=blue)](https://github.com/yeungtuzi/Xiaotu-LLM/releases)
